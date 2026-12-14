@@ -4,7 +4,8 @@
 - **Proyecto:** Mod co-op local/Parsec para **2 jugadores (P1 = Jason, P2 = Lucía)** corriendo como mod nativo independiente sobre **Vodka 0.7.0** (ejecutable host `vodka.exe`, sin modificar el host) y **GTA VI Xbox v1.0.2.1** (`game_scarlett_master.exe`, PE timestamp `1794606036` / `0x6AF...`, base `0x140000000`, `CYBERLEEK`).
 - **Rutas clave en el equipo:**
   - Código `ScriptHookVI.dll` (motor de hooks): `F:\GTA VI fork\shvi-duo-native` → build Release `F:\GTA VI fork\native-shvi-build\Release\ScriptHookVI.dll`
-  - Código plugin `GTA_VI_DUO.asi`: `F:\GTA VI fork\DUO-036` → build Release `F:\GTA VI fork\duo-036-build\Release\GTA_VI_DUO.asi`
+  - Código del plugin: `F:\GTA VI\My only vice\My-only-vice\probe` → `F:\GTA VI fork\my-only-vice-build\Release\GTA_VI_DUO.asi`
+  - Fixture instrumentado: `F:\GTA VI fork\duo-lab-fixture\probe` → `duo-lab-fixture\build`. El caché de `duo-lab-build` apunta a 0.3.0.
   - Mods instalados (activos en Vodka): `F:\GTA VI\DUO Mods` (con `duo-version.json` + `Check-DUO.ps1`)
   - Laboratorio aislado (copia sin tocar saves reales): `F:\GTA VI fork\duo-lab-test-stage` + script `run_veh_lab.ps1` (y fixture con `trial36.inl` en `F:\GTA VI fork\duo-lab-fixture`)
   - Herramienta de desensamblado local: MSVC `dumpbin.exe` contra `F:\GTA VI\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe`
@@ -32,10 +33,10 @@ Implementado y verificado con firma de bytes en `shvi-duo-native\src\games\gta6\
 
 ## 4. Problemas / Backlog Pendiente (Priorizado)
 1. **Movilidad y animaciones de Lucía (P2) a pie** *(mayor prioridad de gameplay)*:
-   - Salto sigue sin animación nativa (solo sube en eje Z).
+   - [T1, matriz de Hydrogen y candidato de salto nativo](T1-SALTO.md). Base instalada con impulso Z. El candidato sin impulso sigue pendiente de validación en Vodka.
    - Agacharse (`crouch`) se mueve raro o vuelve a levantarse de golpe al moverse/disparar.
    - Correr (`L3` / *sprint*) y apuntado con rifle presentan comportamiento/transiciones lentas tipo NPC y disparos ocasionalmente fallidos; falta revisar trepar/escalar obstáculos.
-   - *Hipótesis de ingeniería inversa:* aplicar el mismo análisis de `dumpbin` sobre las tareas de movimiento/salto/crouch/apuntado del ped para ver qué checks `IsPlayerPed` / `GetPlayerInfo` bloquean al clon de P2 (o cómo forzar el estado nativo sin romper P1).
+   - El motor aceptó las 19 tareas de salto de P2. Comparar la transición de locomoción antes de plantear cambios de identidad de jugador.
 2. **Submenús e interacciones nativas del mundo y vehículo:**
    - Hacer que las acciones contextuales (`Y` / `△` / `E`, cajuela, inventario, opciones del coche: motor, faros, radio, puertas/ventanillas) funcionen in-game para P2 sin overlays intrusivos y sin depender de que P1 sea conductor/cercano.
 3. **Lucía original + HUD/rueda nativa:**

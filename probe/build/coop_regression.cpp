@@ -243,9 +243,9 @@ int main() {
     expect(!entering.block(true,8500),"Disconnect must not permanently swallow enter.");
     duo::Jump jump;
     expect(jump.start(true,false,10) && jump.protect(false,220),"Jump starts and blocks walk.");
-    expect(jump.issue(45) && !jump.issue(55),"Issue a single native task after release.");
-    expect(!jump.start(true,true,770) && jump.start(false,false,870),"Buffer a landing jump.");
-    expect(jump.protect(true,1100) && jump.observe(.2f) && jump.issue(1110),"A buffered jump schedules one task.");
+    expect(jump.issue(45,true) && !jump.issue(55,true),"Issue a single native task after release.");
+    expect(!jump.start(true,true,770) && jump.start(false,false,910),"Buffer a landing jump.");
+    expect(jump.protect(true,1100) && jump.issue(1110,true),"A buffered jump schedules one task.");
     duo::Flick flick;
     using D = duo::Direction;
     expect(flick.zone==D::Center && flick.update(1,0,100)==D::Center && flick.zone==D::Right,"First flick selects zone.");

@@ -274,28 +274,20 @@ int main() {
     bootOpen=false; // Lid moving when the second press arrives.
     action(13200,0); action(14200,kXInputDpadRight);
     CHECK(closeLid==2 && hands==1);
+    // A slow approach must not consume the native task's protection window.
     duo::Jump j;
-    CHECK(j.start(true,false,100) && j.issue(100));
-    CHECK(!j.issue(133) && !j.issue(166) && j.protect(true,200));
-    CHECK(!j.start(true,false,300) && !j.observe(.04f));
-    CHECK(j.observe(.18f) && !j.observe(.22f));
-    CHECK(!j.protect(false,1050) && j.start(true,false,1100));
-    CHECK(!j.issue(1500));
-    CHECK(j.start(true,false,2400) && j.issue(2433));
-    CHECK(!j.releaseDue(2712) && j.releaseDue(2713) && !j.releaseDue(2750));
-    CHECK(!j.canLaunch(true,0) && !j.canLaunch(false,-.2f) && j.canLaunch(false,.01f));
-    j.animating=true;
-    CHECK(!j.canLaunch(false,0));
-    j.animating=false;
-    CHECK(j.observe(.13f) && !j.canLaunch(false,0));
-    CHECK(j.start(true,false,3800) && !j.canLaunch(false,0));
-    {
-        duo::Jump rest;
-        CHECK(rest.start(true,false,4000,false) && rest.fromRest);
-        CHECK(!rest.issue(4050,false) && rest.issue(4080,true));
-        CHECK(!rest.releaseDue(4800,1150) && rest.releaseDue(5230,1150));
-        CHECK(rest.protect(false,5750) && !rest.protect(false,5850));
-    }
+    CHECK(!j.runningStride(true,.04f) && !j.runningStride(false,1.45f));
+    CHECK(j.runningStride(true,1.70f) && !j.runningStride(false,2.53f));
+    CHECK(j.runningStride(false,2.91f) && !j.runningStride(true,NAN));
+    CHECK(j.start(true,false,100) && !j.issue(110,false));
+    CHECK(j.issue(700,true) && !j.issue(730,true));
+    CHECK(j.protect(false,1450) && !j.protect(false,1550));
+    CHECK(j.protect(true,2000) && !j.protect(true,2700));
+    CHECK(!j.start(true,true,1880) && !j.start(false,true,1910));
+    CHECK(j.start(false,false,1950) && j.issue(1950,true));
+    CHECK(!j.start(true,true,2070) && !j.start(false,false,2900));
+    CHECK(!j.queued && j.start(true,false,3000));
+    CHECK(!j.issue(3800,true) && !j.protect(false,3800));
     CHECK(duo::drivePowerMultiplier(0.f) == 1.f && duo::drivePowerMultiplier(.15f) == 1.f);
     CHECK(duo::drivePowerMultiplier(1.f) > 2.1f && duo::drivePowerMultiplier(.5f) > 1.f);
     shvi::ui::DrawList shapes;

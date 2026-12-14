@@ -2,12 +2,12 @@
 
 ## Estado actual de carpetas y compilación
 - **Carpeta activa de mods (Vodka 0.7.0):** `F:\GTA VI\DUO Mods` (`GTA_VI_DUO.asi` v0.3.6 + `duo-version.json` actualizados y verificados con `Check-DUO.ps1`).
-- **Código fuente en progreso (0.3.6):** `F:\GTA VI fork\DUO-036\probe`
-- **Build Release x64:** `F:\GTA VI fork\duo-036-build` (`CTest`: 4/4 pruebas pasando: `DUO`, `Gameplay`, `AimEntities`, `LoadPlugin`).
+- **Código fuente actual (0.3.6)** en `F:\GTA VI\My only vice\My-only-vice\probe`.
+- **Build Release x64** en `F:\GTA VI fork\my-only-vice-build`. La carpeta `DUO-036` contiene el proyecto anterior y los datos aislados del laboratorio.
 - **Respaldo intacto de 0.3.5:** `F:\GTA VI fork\DUO-036\respaldo-035\Mods` (y `F:\GTA VI fork\GTA-VI-DUO` sigue en 0.3.5).
 - **Entorno aislado de pruebas automatizadas:**
   - Datos/partida de prueba: `F:\GTA VI fork\DUO-036\data`
-  - Sonda de laboratorio: `F:\GTA VI fork\duo-lab-fixture` (`trial36.inl` lee `F:\GTA VI fork\DUO-036\command.txt`)
+  - Sonda de laboratorio en `F:\GTA VI fork\duo-lab-fixture`. El candidato usa `command_t1.txt` dentro del fixture. Ver [matriz de Hydrogen](T1-SALTO.md).
   - Stage de mods aislado: `F:\GTA VI fork\duo-lab-test-stage`
   - Caché de shaders reutilizable: `F:\GTA VI\Vodka Shaders`
   - Ejecutable del juego: `F:\GTA VI\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe` (ImageBase `0x140000000`, `120,181,760` bytes, sin `.pdb`).
@@ -34,6 +34,7 @@
 - **Implementación:** `go_straight_to_coord(...)`, `walkLookahead` (`10.f` cuando `blend > 1.05f`), `wasCrouchedMoving`, `SET_PED_MAX_MOVE_BLEND_RATIO` y rama `c.crouched` / `sprint` en `F:\GTA VI fork\DUO-036\probe\story_probe.cpp` y `duo_core.h`.
 
 ### 2. `TASK_JUMP` (RVA `0x44C6EF0` -> `0x1444E3330`) y `TASK_CLIMB` (RVA `0x44C4720` -> `0x1444EB1D0`)
+Las notas que siguen describen la base 0.3.6. El candidato T1 retira el impulso artificial y mide la protección desde la emisión de la tarea.
 - Ambas llaman al mismo constructor interno `0x141934B20`, variando únicamente el parámetro `edx`: `0` para `TASK_JUMP`, `1` para `TASK_CLIMB`.
 - `_TASK_JUMP_2` no activó salto en `lab1.log` (`J0 A0`).
 - `TASK_JUMP(ped, false)` en reposo absoluto (`W0`) tampoco activó salto en `lab_run1.log` (`J0 A0`).
@@ -64,6 +65,14 @@
 - `CControl` vive como singleton global en `0x14AB77B90` (accedido por hash vía `0x140B1B050`, lectura de movimiento en `0x1436D5CE0` y tabla en `0x146191250`).
 
 ---
+
+## Investigación parcial de Gemini recuperada en T3
+
+El historial identifica la última ejecución como `gemini-pro-orchestrator`. No aparece un parche separado de Carbon. Mantener estas observaciones como pistas para T2 y T3.
+
+- `GET_PLAYER_PED` en `0x45013E0` toma el índice como byte. `0x4B02E0` usa el global `0xAB56E38` para 0xFF y llama a `0x4B0330` para el resto. Esta última función solo devuelve un puntero para 0. `0x5172940` usa el mismo global. No asumir que el índice 1 resuelve al clon.
+- En `0x50A8B0` se prepara un objeto de 0x58 bytes, con vtable `0x61A50E0`, y se entrega a `0x50AD60`. Falta verificar el contrato de texto y la visibilidad para P2 antes de vincularlo a los prompts. `0x50B0B5` escribe el campo +0xBD0 durante la inicialización y no prueba que sea un lector de texto.
+- El wrapper HUD `0x44C27D0` carga un float y llama a `0x44EF330`. No se verificó que lea la opacidad del HUD. No usarlo como getter.
 
 ## Pendientes / Trabajo futuro
 1. **Validar en vivo con mando real y Parsec** esta 0.3.6 (salto con `TASK_JUMP` sin `TASK_CLIMB` interfiriendo, sprint L3 hasta `5.90 m/s`, agachado continuo, apuntado agachado y munición infinita).

@@ -79,46 +79,30 @@ inline float switchScore(Direction d, float dx, float dy) {
 
 struct Jump {
     Time queued = 0, started = 0, issuedAt = 0;
-    bool launched = false, released = false;
-    bool seen = false, issued = false, animating = false, fromRest = false, climbTried = false;
-    float rise = 0;
-    bool start(bool press, bool airborne, Time now, bool moving = true) {
+    static bool runningStride(bool running, float speed) {
+        // Trial36 #11 reported running at 0.04 m/s and lost the flag at
+        // 2.40 m/s. Fast sprints (#8–10) can also have both gait flags off.
+        return std::isfinite(speed) && (speed>=2.8f || (running && speed>=1.6f));
+    }
+    // A short approach replaces idle, braking and crouched movement. The game
+    // owns takeoff and landing. Count the protection window from TASK_JUMP.
+    bool protect(bool nativeActive, Time now) const {
+        if (!started) return false;
+        if (!issuedAt) return now - started < 720;
+        return now - issuedAt < (nativeActive ? 2000u : 850u);
+    }
+    bool start(bool press, bool nativeActive, Time now) {
         if (press) queued = now + 230;
-        if (now > queued || !queued || airborne || (started && now - started < 850)) return false;
-        queued = 0;
+        if (now > queued) queued = 0;
+        if (!queued || nativeActive || protect(false, now)) return false;
+        queued = issuedAt = 0;
         started = now;
-        seen = issued = animating = launched = released = climbTried = false;
-        fromRest = !moving;
-        issuedAt=0;
-        rise = 0;
         return true;
     }
-    bool protect(bool airborne, Time now) {
-        if (!started) return false;
-        const Time base = fromRest ? 1800 : 850;
-        return now - started < base || ((airborne || animating) && now - started < 2000);
-    }
-    bool observe(float dz) {
-        if (!std::isfinite(dz)) return false;
-        rise = std::max(rise,dz);
-        if (seen || rise < .10f) return false;
-        return seen = true;
-    }
-    bool issue(Time now, bool ready = true) {
-        if (!started || issued || now < started) return false;
-        if (fromRest) {
-            if (now - started > 480) return false;
-            if (!ready && now - started < 400) return false;
-        } else if (now - started > 300) return false;
+    bool issue(Time now, bool ready) {
+        if (!ready || issuedAt || !protect(false, now)) return false;
         issuedAt = now;
-        return issued = true;
-    }
-    bool releaseDue(Time now, Time waitMs = 280) {
-        if (!issued || released || now - issuedAt < waitMs) return false;
-        return released=true;
-    }
-    bool canLaunch(bool airborne,float dz) const {
-        return released && !launched && !seen && !animating && !airborne && std::abs(dz)<.10f;
+        return true;
     }
 };
 

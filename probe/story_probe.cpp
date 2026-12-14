@@ -359,7 +359,6 @@ struct CloneSlot {
     bool interactionHeld = false;
     bool suppressWheel = false;
     std::uint64_t trunkAt = 0;
-    Vec3 jumpOrigin{}, takeoff{};
     std::uint64_t lastAiLockMs = 0;
     // Combat & weapon state
     int weaponIdx = -1; // -1 = unarmed
@@ -2152,7 +2151,8 @@ void run(void*) {
     const bool hasStand         = has("TASK_STAND_STILL");
     const bool hasClearTask     = has("CLEAR_PED_TASKS");
     const bool hasGoStraight    = has("TASK_GO_STRAIGHT_TO_COORD");
-    const bool hasIsWalking     = has("IS_PED_WALKING");
+    const bool hasRunState      = has("IS_PED_RUNNING");
+    const bool hasSpeed         = has("GET_ENTITY_SPEED");
     const bool canSteer = hasGoStraight || has("TASK_GO_TO_COORD_ANY_MEANS");
     if (!canSteer) api->log("DUO: guest walking unsupported by runtime");
     const bool checkAir = has("IS_ENTITY_IN_AIR");
@@ -2161,10 +2161,7 @@ void run(void*) {
     const bool canHealth = has("GET_ENTITY_HEALTH") && has("GET_ENTITY_MAX_HEALTH");
     const bool canStamina = has("_GET_PED_STAMINA") && has("_GET_PED_MAX_STAMINA");
     const bool hasJump = has("TASK_JUMP");
-    const bool hasClimb = has("TASK_CLIMB");
     const bool hasInfClip = has("SET_PED_INFINITE_AMMO_CLIP");
-    const bool canLift = checkAir && checkSwim && checkClimb && has("SET_ENTITY_VELOCITY");
-    const bool canRelease = canLift && has("SET_ENTITY_COORDS_NO_OFFSET");
     const bool checkVault = has("IS_PED_VAULTING");
     const bool readEnter         = has("IS_CONTROL_JUST_PRESSED");
     const bool forcePosture = has("FORCE_PED_MOTION_STATE");
@@ -3645,79 +3642,74 @@ void run(void*) {
                 if (choice >= 0) equip(c, choice ? guest.owned[choice-1] : 0,tNow);
                 if (c.wheel.open) { in.aim = in.fire = false; in.aimRight = in.aimUp = 0; }
             }
+            // Sample L3 even on frames consumed by aim, menus or vehicle control.
+            const bool sprintEdge=in.sprint && !c.prevSprintBtn;
+            c.prevSprintBtn=in.sprint;
+            const float stickMag=std::hypot(in.moveFwd,in.moveRight);
+            if (inVeh || menuBlocksGameplay || c.wheel.open || c.crouched || in.crouchPressed ||
+                in.aim || in.fire || stickMag<=.08f) c.sprintLatched=false;
+            else if (sprintEdge) c.sprintLatched=!c.sprintLatched;
+            in.sprint=in.sprint || c.sprintLatched;
             c.focus = clampf(c.focus + dt * (!driving && in.aim ? -0.065f : 0.11f), 0.f, 1.f);
             if (in.reloadPressed && !inVeh && !menuBlocksGameplay && !in.vehicleMenu &&
                 !in.jumpPressed && !in.carModifier && !c.wheel.open && !valid(c.heldBoot) &&
-                !valid(c.targetVeh) && !c.jump.protect(false,tNow)) {
+                !valid(c.targetVeh) && !c.jump.started) {
                 reload_guest(c,clone_effective_weapon(c,hasGetCurWpn,hasHeldWpn),tNow,hasMaxClip,hasReload);
             }
-            // Consume jump before a held trigger can schedule an aim or movement task.
-            if (inVeh || !finite(cpos)) c.jump = {};
-            else if (in.jumpPressed || c.jump.queued || (c.jump.started && tNow - c.jump.started < 2100)) {
-                // The engine can report grounded on ascent. Protect the entire arc from walk tasks.
-                float dz=cpos.z-c.jumpOrigin.z;
-                const bool airborne = (checkAir && A::IS_ENTITY_IN_AIR(c.actor)) ||
-                    (c.jump.launched && tNow-c.jump.started<1350 && dz>.12f);
+            // Protect the native jump from competing locomotion and aim tasks.
+            if (inVeh || !finite(cpos) || !hasJump) c.jump = {};
+            else if (in.jumpPressed || c.jump.queued || c.jump.started) {
+                const bool airborne = checkAir && A::IS_ENTITY_IN_AIR(c.actor);
+                const bool active = airborne || (reportsJump && A::IS_PED_JUMPING(c.actor));
+                auto runningStride = [&]() {
+                    return hasSpeed && duo::Jump::runningStride(hasRunState && A::IS_PED_RUNNING(c.actor),
+                                                                A::GET_ENTITY_SPEED(c.actor));
+                };
                 const bool blocked = (checkSwim && A::IS_PED_SWIMMING(c.actor)) ||
                                      (checkClimb && A::IS_PED_CLIMBING(c.actor)) ||
                                      (checkVault && A::IS_PED_VAULTING(c.actor)) ||
                                      (hasIsRagdoll && A::IS_PED_RAGDOLL(c.actor));
-                if (blocked) c.jump = {};
-                if (!blocked && !menuBlocksGameplay && (hasJump || canLift) &&
-                    c.jump.start(in.jumpPressed, airborne, tNow, c.wasMoving)) {
-                    clear_clone_veh_target(c);
-                    // TASK_JUMP inherits the running task. Clearing it here brakes the
-                    // actor and prevents the engine from blending into the takeoff.
-                    if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,1.f);
-                    if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, in.sprint ? 3.0f : 2.0f);
-                    c.crouched = c.wasMoving = c.wasCrouchedMoving = c.wasAiming = false;
-                    c.lastAimLock = {};
-                    c.jumpOrigin=cpos;
-                    dz=0;
-                    float speed=(in.sprint?4.f:2.5f)/std::max(1.f,std::hypot(in.moveFwd,in.moveRight));
-                    c.takeoff={speed*(camFx*in.moveFwd+camRx*in.moveRight),
-                               speed*(camFy*in.moveFwd+camRy*in.moveRight),4.35f};
-                    if (c.jump.fromRest && hasGoStraight) {
-                        float dx = c.takeoff.x, dy = c.takeoff.y;
-                        float dlen = std::hypot(dx, dy);
-                        if (dlen < .1f && hasForward) {
-                            const auto fwd = A::GET_ENTITY_FORWARD_VECTOR(c.actor);
-                            if (finite(fwd)) { dx = fwd.x; dy = fwd.y; dlen = std::hypot(dx, dy); }
-                        }
-                        if (dlen > .01f) {
-                            dx /= dlen; dy /= dlen;
-                            const float h = wrap_rad(std::atan2(-dx, dy));
-                            go_straight_to_coord(c.actor, {cpos.x + dx * 4.f, cpos.y + dy * 4.f, cpos.z}, 2.0f, h);
-                        }
-                    }
+                if (blocked) {
+                    c.jump = {};
+                    continue;
                 }
-                if (!blocked && c.jump.protect(airborne,tNow)) {
-                    const bool jumpReady = !c.jump.fromRest || !hasGoStraight ||
-                        (hasIsWalking && A::IS_PED_WALKING(c.actor));
-                    if (c.jump.issue(tNow, jumpReady)) {
-                        if (hasJump) A::TASK_JUMP(c.actor,false);
-                        api->log("DUO: guest jump input received");
-                    }
-                    if (reportsJump && !c.jump.animating && A::IS_PED_JUMPING(c.actor)) {
-                        c.jump.animating=true;
-                        api->log("DUO: guest jump task active");
-                    }
-                    if (c.jump.observe(dz)) api->log("DUO: guest jump height confirmed");
-                    // Leave a native jump or traversal alone. One small release and impulse only,
-                    // then let the physics engine handle horizontal travel, contact and landing.
-                    if (canLift && c.jump.releaseDue(tNow, c.jump.fromRest ? 1150u : 650u)) {
-                        if (!menuBlocksGameplay && c.jump.canLaunch(airborne,dz) && finite(c.takeoff)) {
-                            if (canRelease) {
-                                Vec3 feet=cpos;
-                                feet.z+=.18f;
-                                A::SET_ENTITY_COORDS_NO_OFFSET(c.actor,feet,true,false,false,-1.f);
-                            }
-                            A::SET_ENTITY_VELOCITY(c.actor,c.takeoff);
-                            c.jump.launched=true;
+                if (menuBlocksGameplay || device==InputDevice::None || c.wheel.open) {
+                    c.jump.queued=0;
+                    if (!c.jump.issuedAt) c.jump={};
+                } else if (c.jump.start(in.jumpPressed,active,tNow)) {
+                    clear_clone_veh_target(c);
+                    if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,1.f);
+                    if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor,3.f);
+                    // Preserve a live running stride. Walking at ~1.45 m/s can
+                    // set both native flags without ever leaving the ground.
+                    const bool running = c.wasMoving && !c.crouched && !c.wasAiming && runningStride();
+                    if (!running && hasGoStraight) {
+                        float dx=camFx*in.moveFwd+camRx*in.moveRight;
+                        float dy=camFy*in.moveFwd+camRy*in.moveRight;
+                        if (std::hypot(dx,dy)<=.08f && hasForward) {
+                            const auto fwd=A::GET_ENTITY_FORWARD_VECTOR(c.actor);
+                            dx=fwd.x; dy=fwd.y;
                         }
+                        const float len=std::hypot(dx,dy);
+                        if (std::isfinite(len) && len>.01f) {
+                            const Vec3 dest{cpos.x+dx*4.f/len,cpos.y+dy*4.f/len,cpos.z};
+                            go_straight_to_coord(c.actor,dest,2.2f,wrap_rad(std::atan2(-dx,dy)));
+                        }
+                    }
+                    c.wasMoving=true; // Replace or stop the approach when protection ends.
+                    c.walkAt=0;
+                    c.crouched=c.wasCrouchedMoving=c.wasSprinting=c.wasAiming=false;
+                    c.lastAimLock={};
+                    if (c.jump.issue(tNow,running || !hasGoStraight)) A::TASK_JUMP(c.actor,false);
+                }
+                if (c.jump.protect(active,tNow)) {
+                    if (!active && !c.jump.issuedAt && tNow>c.jump.started) {
+                        const bool ready=runningStride() || tNow-c.jump.started>=600;
+                        if (c.jump.issue(tNow,ready)) A::TASK_JUMP(c.actor,false);
                     }
                     continue;
                 }
+                c.jump.started=c.jump.issuedAt=0;
             }
             // Never let native AI start autonomous combat or fleeing on a clone when its player isn't aiming/firing
             if (!c.storyPartner && !inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
@@ -3977,7 +3969,7 @@ void run(void*) {
 
                 // Strafe while aiming, or hold aim stance with arms up when standing still
                 if (hasAimWalkTask) {
-                    const bool walking = (in.moveFwd * in.moveFwd + in.moveRight * in.moveRight) > 0.08f;
+                    const bool walking = stickMag > .08f;
                     Vec3 go = cpos;
                     float aimSpeed = 0.0f;
                     if (walking) {
@@ -3986,18 +3978,16 @@ void run(void*) {
                         float mlen = std::hypot(mdx, mdy);
                         if (mlen > 0.001f) { mdx /= mlen; mdy /= mlen; }
                         go = Vec3{cpos.x + mdx * 3.0f, cpos.y + mdy * 3.0f, cpos.z};
-                        aimSpeed = 1.0f;
-                    } else {
-                        float adx = aimPos.x - cpos.x, ady = aimPos.y - cpos.y;
-                        float an = std::max(0.1f, std::hypot(adx, ady));
-                        go = Vec3{cpos.x + (adx / an) * 20.0f, cpos.y + (ady / an) * 20.0f, cpos.z};
-                        aimSpeed = 0.0f;
+                        aimSpeed = std::clamp(stickMag,.35f,c.crouched ? .75f : 1.f);
                     }
                     const bool goMoved = (std::fabs(go.x - c.lastAimGo.x) + std::fabs(go.y - c.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
                     const bool aimMoved = (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 0.16f;
-                    if (freshAim || walking != c.lastAimWalking || goMoved || aimMoved || (tNow - c.lastAimTaskMs >= 3500)) {
+                    const bool transition = freshAim || walking != c.lastAimWalking || in.crouchPressed;
+                    const auto age=tNow-c.lastAimTaskMs;
+                    // Keep tracking every frame without restarting the same animation on bone jitter.
+                    if (transition || goMoved || (aimMoved && age>=100) || age>=3500) {
                         A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, 0, 0, Ref{});
-                        if (c.crouched && forcePosture && (freshAim || walking != c.lastAimWalking))
+                        if (c.crouched && forcePosture && transition)
                             A::FORCE_PED_MOTION_STATE(c.actor, joaat("motionstate_crouch_walk"), false, 0, false);
                         c.lastAimTaskMs = tNow;
                         c.lastAimGo = go;
@@ -4014,18 +4004,14 @@ void run(void*) {
                 c.wasAiming = false;
                 c.wasCrouchedMoving = false;
                 c.lastAimLock = {};
-                if (c.crouched && canDuck) A::TASK_DUCK(c.actor, -1);
-                else if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
+                // A moving guest receives its locomotion task below, without a one-frame stop.
+                if (stickMag<=.08f) {
+                    if (c.crouched && canDuck) A::TASK_DUCK(c.actor, -1);
+                    else if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
+                }
             }
 
             if (hasInfClip) A::SET_PED_INFINITE_AMMO_CLIP(c.actor, true);
-            const bool sprintEdge = in.sprint && !c.prevSprintBtn;
-            c.prevSprintBtn = in.sprint;
-            const float stickMag = std::hypot(in.moveFwd, in.moveRight);
-            if (inVeh || c.crouched || stickMag <= .08f) c.sprintLatched = false;
-            else if (sprintEdge) c.sprintLatched = !c.sprintLatched;
-            in.sprint = in.sprint || c.sprintLatched;
-
             const auto motion=guest_motion(in,c.crouched,camFx,camFy,camRx,camRy);
             if (motion || c.wasMoving) {
                 // Do not interrupt traversal, falling or a native recovery animation.

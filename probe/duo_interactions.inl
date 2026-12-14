@@ -11,7 +11,7 @@ if (!inVeh && !menuBlocksGameplay && !c.wheel.open && !valid(c.targetVeh) && fin
         }
         c.wasMoving=false;
         c.wasCrouchedMoving=false;
-        if (c.crouched && canDuck && std::hypot(in.moveFwd,in.moveRight)<=.08f)
+        if (c.crouched && !in.aim && !in.fire && !c.wasAiming && canDuck && std::hypot(in.moveFwd,in.moveRight)<=.08f)
             A::TASK_DUCK(c.actor,-1);
     }
     if (in.vehTogglePressed) c.crouched=false;

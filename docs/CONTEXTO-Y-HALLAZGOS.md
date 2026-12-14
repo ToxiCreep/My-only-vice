@@ -1,0 +1,72 @@
+# GTA VI DUO 0.3.6 — Contexto técnico y hallazgos (Build 1.0.2.1 / PE 1794606036)
+
+## Estado actual de carpetas y compilación
+- **Carpeta activa de mods (Vodka 0.7.0):** `F:\GTA VI\DUO Mods` (`GTA_VI_DUO.asi` v0.3.6 + `duo-version.json` actualizados y verificados con `Check-DUO.ps1`).
+- **Código fuente en progreso (0.3.6):** `F:\GTA VI fork\DUO-036\probe`
+- **Build Release x64:** `F:\GTA VI fork\duo-036-build` (`CTest`: 4/4 pruebas pasando: `DUO`, `Gameplay`, `AimEntities`, `LoadPlugin`).
+- **Respaldo intacto de 0.3.5:** `F:\GTA VI fork\DUO-036\respaldo-035\Mods` (y `F:\GTA VI fork\GTA-VI-DUO` sigue en 0.3.5).
+- **Entorno aislado de pruebas automatizadas:**
+  - Datos/partida de prueba: `F:\GTA VI fork\DUO-036\data`
+  - Sonda de laboratorio: `F:\GTA VI fork\duo-lab-fixture` (`trial36.inl` lee `F:\GTA VI fork\DUO-036\command.txt`)
+  - Stage de mods aislado: `F:\GTA VI fork\duo-lab-test-stage`
+  - Caché de shaders reutilizable: `F:\GTA VI\Vodka Shaders`
+  - Ejecutable del juego: `F:\GTA VI\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe` (ImageBase `0x140000000`, `120,181,760` bytes, sin `.pdb`).
+  - Tabla de natives: `F:\GTA VI\DUO Mods\shvi\natives\1794606036.json` y `F:\GTA VI fork\shvi-duo-native\sdk\include\shvi\natives_full.hpp`.
+
+---
+
+## Hallazgos 1:1 desensamblando `game_scarlett_master.exe` (1794606036)
+
+### 1. `TASK_GO_STRAIGHT_TO_COORD` (RVA `0x44C5BE0` -> `0x1444E7260`)
+- **Por qué fallaba el wrapper generado en `natives_full.hpp`:**
+  El stub `0x1444C5BE0` copia `ctx->args[2..11]` (`80` bytes desde `rax+0x10`) directamente como estructura empaquetada `rdx` (`rdi`) hacia `0x1444E7260`:
+  - `rdi + 0x00..0x08` (`args[2]`, `args[3]`): `Vec3` empaquetado (`pack_xy(dest)` en `args[2]`, `dest.z` en `args[3]` bajo).
+  - `rdi + 0x10` (`args[4]` 32 bits bajos): `float moveBlend`.
+  - `rdi + 0x14` (`args[4]` 32 bits altos): `int32_t timeBeforeTeleport` (`-1` = `0xFFFFFFFF`, si `!= -1 && <= 0` sale inmediatamente sin mover al ped).
+  - `rdi + 0x18` (`args[5]` byte bajo): `bool` (`not/and 1` en `r12+0x2FD`).
+  - `rdi + 0x1C` (`args[5]` 32 bits altos): `float` (`stopRadius` / rango en `r12+0x2F4`).
+  - `rdi + 0x20` (`args[6]` 32 bits bajos): `float finalHeading`.
+  - `rdi + 0x24..0x33` (`args[6]` altos + `args[7]` + `args[8]` bajos): `Entity` relativa opcional (`0` si no aplica).
+- **Resultado validado en Vodka aislado (`lab_run1.log`, `lab_run2.log` y `lab_run5.log`):**
+  - Caminata (`W1`): `1.43 m/s`, zancada `-0.446 -> +0.480`, sin rodeo de navmesh.
+  - **Agachado (`crouched`):** `TASK_GO_STRAIGHT_TO_COORD` resetea la postura de agachado a de pie (`head=0.44..0.50` en `lab_run5.log` `method=74`). Para moverse agachado continuo sin levantarse ni snappear hay que usar `TASK_GO_TO_COORD_ANY_MEANS` y aplicar `FORCE_PED_MOTION_STATE(ped, joaat("motionstate_crouch_walk"), false, 0, false)` **una sola vez al iniciar** (`!c.wasCrouchedMoving`), sin repetirlo en los `refresh` de `650 ms` (`lab_run5.log` `method=75`: `head=-0.02..+0.03` continuo). Al apuntar/disparar agachado (`method=76`) se aplica al inicio de apuntar y al soltar se llama `TASK_DUCK(ped, -1)` en vez de `TASK_STAND_STILL`.
+  - **Correr con L3:** `FORCE_PED_MOTION_STATE(motionstate_sprint)` rompía la animación (`W0R0`, salto instantáneo a `7.03 m/s` y bloqueo de `TASK_JUMP` en `lab_run4.log`). En su lugar, `SET_PED_MAX_MOVE_BLEND_RATIO(ped, 3.0f)` + `go_straight_to_coord(..., 2.2f)` con `walkLookahead = 10.0f` alcanza hasta `5.90 m/s` con ciclo de zancada natural (`lab_run5.log` `method=71`) y permite salto real en `96 ms` (`method=73`). En `story_probe.cpp`, L3 soporta mantener pulsado y toque para alternar (`sprintLatched` / `wasSprinting`).
+- **Implementación:** `go_straight_to_coord(...)`, `walkLookahead` (`10.f` cuando `blend > 1.05f`), `wasCrouchedMoving`, `SET_PED_MAX_MOVE_BLEND_RATIO` y rama `c.crouched` / `sprint` en `F:\GTA VI fork\DUO-036\probe\story_probe.cpp` y `duo_core.h`.
+
+### 2. `TASK_JUMP` (RVA `0x44C6EF0` -> `0x1444E3330`) y `TASK_CLIMB` (RVA `0x44C4720` -> `0x1444EB1D0`)
+- Ambas llaman al mismo constructor interno `0x141934B20`, variando únicamente el parámetro `edx`: `0` para `TASK_JUMP`, `1` para `TASK_CLIMB`.
+- `_TASK_JUMP_2` no activó salto en `lab1.log` (`J0 A0`).
+- `TASK_JUMP(ped, false)` en reposo absoluto (`W0`) tampoco activó salto en `lab_run1.log` (`J0 A0`).
+- `TASK_JUMP(ped, false)` con una tarea activa de locomoción (`TASK_GO_TO_COORD_ANY_MEANS` o `go_straight_to_coord`):
+  - En movimiento: activó `J1` en ~`50 ms`, arco natural `z: 3.60 -> 3.93 m`.
+  - Desde reposo iniciando primero un paso de despegue con `go_straight_to_coord`: activó `J1 A1` (`z: 3.58 -> 3.93 m`).
+- **Diagnóstico de salto en vivo (`shvi.log`) y en `lab_run5.log`:**
+  - En `lab_run5.log` `method=72` (desde reposo con `go_straight_to_coord(1.0)`), `TASK_JUMP` tardó hasta `~611 ms` (`v` alcanzando `1.70 m/s`) en activar `IS_PED_JUMPING` (`J1` -> `A1`, `z: 3.59 -> 3.93`); en `method=73` (corriendo a `4.11 m/s`) activó `J1` en `96 ms` y `A1` en `200 ms`.
+  - Llamar a `TASK_CLIMB` a los `140 ms` y usar el fallback de velocidad `Z` demasiado pronto (`900 ms`/`550 ms`) pisaba a `TASK_JUMP` antes de despegar (`shvi.log` sin `guest jump task active`). Se retiró `TASK_CLIMB` automático del salto, `fromRest` acelera con `blend = 2.0f`, `protect` base sube a `1800 ms` desde reposo y `releaseDue` espera `1150 ms` desde reposo / `650 ms` en movimiento.
+
+### 3. Conducción (`TASK_VEHICLE_TEMP_ACTION` + `SET_VEHICLE_STEER_BIAS` + `SET_VEHICLE_CHEAT_POWER_INCREASE`)
+- `TASK_VEHICLE_TEMP_ACTION` con `action = 23` produce aceleración fuerte (`~13.2 m/s` en 2 s) pero la IA mete giros propios (`~48°` en 3 s con `bias = 0`).
+- `action = 9` mantiene línea recta (`< 0.1°` de desvío) pero con aceleración moderada (`~7.8 m/s` en 3 s).
+- Reiniciar `TASK_VEHICLE_TEMP_ACTION` cada `150 ms` reseteaba la dirección de las ruedas delanteras provocando tironeo visual. `duo::refreshDriveAction` ahora usa duración `2000 ms` y refresca a `1200 ms` (inmediato al cambiar `action`).
+- `SET_VEHICLE_CHEAT_POWER_INCREASE` (RVA `0x4A92630` -> `0x144A9E620`) recibe `(veh, float)` sin errores. En `lab_run1.log` con `2.2f` + `action = 9`: `7.59 m/s` a 1 s y `14.15 m/s` a 3 s, recto sin zigzag.
+- **Implementación:** `duo::drivePowerMultiplier(in.throttle)` (`1.0f..2.2f`) en `duo_core.h` y `story_probe.cpp`, restableciendo a `1.0f` al soltar acelerador o dejar el asiento de conductor.
+
+### 4. HUD de P2 (`duo_hud.inl` + `duo_core.h`)
+- `shvi::draw_image` en `shvi-duo-native\src\core\overlay_d3d12.cpp` usa formato RGBA (`IM_COL32((rgba>>24)&FF, (rgba>>16)&FF, (rgba>>8)&FF, rgba&FF)`), permitiendo fade por alpha con `0xFFFFFF00u | imgAlpha`.
+- `duo::HudFade` muestra el HUD de P2 (~160 ms fade-in) ante cambios de vida/stamina/foco/arma/modo, vida baja (`<=25%`), apuntado o rueda de armas, y lo desvanece (~550 ms fade-out) tras `3.6 s` de estabilidad. `guest_prompt.inl` permanece siempre al 100% de opacidad.
+
+### 5. Munición infinita y avisos de entorno (`story_probe.cpp`, `duo_hud.inl`, `guest_prompt.inl`)
+- **Munición infinita de P2:** `SET_PED_INFINITE_AMMO_CLIP(c.actor, true)` en `story_probe.cpp`, eliminación del descuento en `guest.spend` / bloqueo en `0` dentro de `fire_clone_weapon`, recarga completa del cargador en `reload_guest` y etiqueta `"   INF"` en `duo_hud.inl`.
+- **Avisos de entorno y prompts nativos:** `shvi::hud_help_show` (`shvi-duo-native/src/games/gta6/vi_hud.h`) únicamente expone la caja de ayuda superior izquierda (`HUD message type 4`). Sin embargo, `1794606036.json` y `game_scarlett_master.exe` implementan natives `_UI_PROMPT_*` (`_UI_PROMPT_REGISTER_BEGIN` `0x44FBAD0`, `_UI_PROMPT_CONTEXT_SET_POINT` `0x450AD80`, `_UI_PROMPT_CONTEXT_SET_RADIUS` `0x450ADE0`, `_UI_PROMPT_SET_CONTROL_ACTION` `0x450B7C0`, `_0xD1E3705136AD7FE8`) pendientes de validar visualmente en laboratorio. `script.rpf` usa cabecera `RPF9` (`9FPR`) cifrada y sus interactuables leen `Player 0`.
+
+### 6. Capa de jugador único en `game_scarlett_master.exe` (análisis para "bisturí")
+- `0x1404B0330` devuelve el puntero único `[0x14AB56E38]` (Jason) y `0x14527F5C0` (`IsLocalPlayer`) compara `ped == [0x14A02DFD0]` en más de 40 sitios (incluido `FORCE_PED_MOTION_STATE` en `0x140395034`).
+- `CControl` vive como singleton global en `0x14AB77B90` (accedido por hash vía `0x140B1B050`, lectura de movimiento en `0x1436D5CE0` y tabla en `0x146191250`).
+
+---
+
+## Pendientes / Trabajo futuro
+1. **Validar en vivo con mando real y Parsec** esta 0.3.6 (salto con `TASK_JUMP` sin `TASK_CLIMB` interfiriendo, sprint L3 hasta `5.90 m/s`, agachado continuo, apuntado agachado y munición infinita).
+2. **Probar `_UI_PROMPT_*` en laboratorio** para comprobar si dibujan avisos flotantes nativos por pulsación de P2 sin necesidad de descifrar `script.rpf`.
+3. **Bisturí de calidad ("mini Ruta B"):** evaluar si conviene hookear un bloque acotado (p. ej. locomoción/conducción) tras estabilizar lo actual.
+4. **Submenú nativo del coche e interactuables del mapa cuando los usa P2** (`script.rpf` / `Player 0`), **HUD 1:1** y **Lucía original en historia**.

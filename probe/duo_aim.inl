@@ -1,0 +1,77 @@
+// Included inside the game loop. P1 keeps the original camera controls.
+auto guestAim = [&](CloneSlot& c, const CloneInput& input, Vec3 origin, bool fresh, Ref ownCar) {
+    using D = duo::Direction;
+    auto project = [&](Vec3 p, float& x, float& y) {
+        if (!hasScreenCoord) return false;
+        if (!A::GET_SCREEN_COORD_FROM_WORLD_COORD(p,shvi_p2u(&x),shvi_p2u(&y))) return false;
+        y = 1.f - y;
+        return x >= 0 && x <= 1 && y >= 0 && y <= 1;
+    };
+    auto eligible = [&](Ref ref, bool vehicle) {
+        if (!valid(ref) || same(ref,c.actor) || same(ref,player) || same(ref,ownCar) ||
+            same(ref,playerVehicle) || !A::DOES_ENTITY_EXIST(ref) || (hasIsDead && A::IS_ENTITY_DEAD(ref))) return false;
+        if (!vehicle && (is_teammate(ref,player,clones,c.actor) ||
+            (hasHumanPed && !A::IS_PED_HUMAN(ref)))) return false;
+        Vec3 p = A::GET_ENTITY_COORDS(ref,true);
+        if (!finite(p) || dist_sq(origin,p) > 45.f*45.f) return false;
+        float x,y;
+        return !hasScreenCoord || project(p,x,y);
+    };
+    if (fresh || !eligible(c.lastAimLock,c.vehicleLock)) {
+        if (fresh || valid(c.lastAimLock)) c.scanAt = 0;
+        c.lastAimLock = {};
+        c.flick = {};
+    }
+    auto direction = valid(c.lastAimLock) ? c.flick.update(input.aimRight,input.aimUp,tNow) : D::Center;
+    if ((!valid(c.lastAimLock) && tNow >= c.scanAt) || direction != D::Center) {
+        c.scanAt = tNow + 180;
+        Ref best{};
+        bool vehicle = false;
+        float score = 1e9f, ox = 0, oy = 0;
+        if (valid(c.lastAimLock)) project(A::GET_ENTITY_COORDS(c.lastAimLock,true),ox,oy);
+        std::array<Ref,512> entities{};
+        for (auto kind : {SHVI_ENTITY_PED, SHVI_ENTITY_VEHICLE}) {
+            const bool car = kind == SHVI_ENTITY_VEHICLE;
+            int n = shvi::world_get_all(kind,entities.data(),int(entities.size()));
+            for (int i=0; i<n && i<int(entities.size()); ++i) {
+                Ref entity = entities[i];
+                if (same(entity,c.lastAimLock) || !eligible(entity,car)) continue;
+                Vec3 point = A::GET_ENTITY_COORDS(entity,true);
+                float cost = dist_sq(origin,point);
+                if (direction != D::Center) {
+                    float x,y;
+                    if (!project(point,x,y)) continue;
+                    cost = duo::switchScore(direction,x-ox,y-oy);
+                }
+                if (cost < score) { score = cost; best = entity; vehicle = car; }
+            }
+        }
+        if (valid(best)) {
+            c.lastAimLock = best;
+            c.vehicleLock = vehicle;
+            c.flick.zone = D::Center;
+            c.flick.armed = std::max(std::abs(input.aimRight),std::abs(input.aimUp)) < .32f;
+        }
+    }
+    if (!valid(c.lastAimLock))
+        return c.reticle = {origin.x + 25.f * camFx,origin.y + 25.f * camFy,origin.z + .4f};
+    Vec3 base = A::GET_ENTITY_COORDS(c.lastAimLock,true);
+    if (c.vehicleLock) return c.reticle = base;
+    const char* bone = "skel_spine3";
+    float z = .25f, side = 0.f;
+    switch (c.flick.zone) {
+    case D::Up: bone = "skel_head"; z = .72f; break;
+    case D::Down: bone = "skel_l_calf"; z = -.48f; break;
+    case D::Left: bone = "skel_l_forearm"; side = -.3f; break;
+    case D::Right: bone = "skel_r_forearm"; side = .3f; break;
+    default: break;
+    }
+    if (hasBoneIndex && hasBonePos) {
+        auto index = A::GET_ENTITY_BONE_INDEX_BY_NAME(c.lastAimLock,static_cast<int>(joaat(bone)));
+        if (index >= 0) {
+            Vec3 point = A::GET_WORLD_POSITION_OF_ENTITY_BONE(c.lastAimLock,index);
+            if (finite(point) && dist_sq(base,point)<4.f) return c.reticle = point;
+        }
+    }
+    return c.reticle = {base.x + side*camRx,base.y + side*camRy,base.z+z};
+};

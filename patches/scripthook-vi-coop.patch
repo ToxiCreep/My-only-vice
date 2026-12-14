@@ -1,0 +1,1003 @@
+diff --git a/src/core/core_main.cpp b/src/core/core_main.cpp
+index d7c62fe..3d1ba2a 100644
+--- a/src/core/core_main.cpp
++++ b/src/core/core_main.cpp
+@@ -1460,8 +1460,10 @@ extern "C" __declspec(dllexport) const shvi_api* shvi_get_api(std::uint32_t abiM
+ 
+ // Mods-folder start: a layer that loads every DLL in its mods folder calls nothing of ours, so
+ // a thread waits for the title. Never wait here, under the loader lock.
++#include "duo_start.inl"
+ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
+     if (reason == DLL_PROCESS_ATTACH && shvi::LoadedFromModsFolder(inst)) {
++        DuoSelectInput(inst);
+         if (HANDLE t = CreateThread(nullptr, 0, &shvi::ModsFolderThread, nullptr, 0, nullptr)) CloseHandle(t);
+     }
+     return TRUE;
+diff --git a/src/core/duo_start.inl b/src/core/duo_start.inl
+new file mode 100644
+index 0000000..7f3e387
+--- /dev/null
++++ b/src/core/duo_start.inl
+@@ -0,0 +1,25 @@
++// Select the bundled SDL backend for this launch only. Never modify launcher settings.
++static void DuoSelectInput(HINSTANCE self) {
++    wchar_t path[1024]{}, host[1024]{};
++    auto n = GetModuleFileNameW(self,path,1024);
++    auto h = GetModuleFileNameW(nullptr,host,1024);
++    if (!n || n >= 960 || !h || h >= 1024) return;
++    auto exe = wcsrchr(host,L'\\');
++    if (!exe || _wcsicmp(exe+1,L"vodka.exe")) return;
++    auto last = wcsrchr(path,L'\\');
++    if (!last) return;
++    *last=0;
++    wchar_t dll[1024]{};
++    wcscpy_s(dll,path);
++    wcscat_s(dll,L"\\shvi\\plugins\\GTA_VI_DUO.asi");
++    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) return;
++    wcscpy_s(dll,path);
++    wcscat_s(dll,L"\\shvi\\input\\SDL3.dll");
++    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) return;
++    *wcsrchr(dll,L'\\')=0;
++    if (!SetEnvironmentVariableW(L"LARP_SDL_PATH",dll)) return;
++    SetEnvironmentVariableW(L"LARP_DUALSENSE",L"0");
++    SetEnvironmentVariableW(L"LARP_DS_SDL",L"1");
++    SetEnvironmentVariableW(L"VICTORY_SCRIPTHOOK_DIR",path);
++    SetEnvironmentVariableW(L"DUO_NATIVE_INPUT",L"1");
++}
+diff --git a/src/core/input_block.cpp b/src/core/input_block.cpp
+index 0b78b6f..7d26f13 100644
+--- a/src/core/input_block.cpp
++++ b/src/core/input_block.cpp
+@@ -82,6 +82,12 @@ std::wstring SystemDll(const wchar_t* name) {
+ }  // namespace
+ 
+ BlockState& State() { return g_state; }
++extern "C" __declspec(dllexport) short DuoGameplayKeyV1(int vk) {
++    return g_key ? g_key(vk) : GetAsyncKeyState(vk);
++}
++extern "C" __declspec(dllexport) void DuoKeyboardBlockV1() {
++    if (Supported() & kBlockKeyboard) g_state.Request(kBlockKeyboard);
++}
+ std::uint32_t Supported() { return g_supported.load(); }
+ 
+ std::uint32_t Install() {
+diff --git a/src/games/gta6/coop_camera_bridge.inl b/src/games/gta6/coop_camera_bridge.inl
+new file mode 100644
+index 0000000..bbfc3eb
+--- /dev/null
++++ b/src/games/gta6/coop_camera_bridge.inl
+@@ -0,0 +1,380 @@
++// Included by the ScriptHook VI GTA VI profile for build 1794606036.
++namespace coop_camera {
++constexpr std::uintptr_t kApplyViewRva = 0x874E80;
++constexpr std::uintptr_t kPublishCallRva = 0x4A24896;
++constexpr std::uintptr_t kBuildFrameRva = 0xA81940;
++constexpr std::uintptr_t kPrepareSceneRva = 0x11C68F0;
++constexpr std::uintptr_t kPrepareSceneCallRva = 0xA81AE1;
++constexpr std::uintptr_t kBuildFrustumRva = 0x11C6CA0;
++constexpr std::uintptr_t kBuildFrustumCallRva = 0x11C6C34;
++constexpr std::uintptr_t kSceneLensScaleRva = 0xAE6EC0;
++constexpr std::uintptr_t kMainViewportOwnerRva = 0xA94D9F0;
++constexpr std::uintptr_t kPublishSceneCameraRva = 0xF51CB0;
++constexpr std::uintptr_t kPublishSceneCameraCallRva = 0xC6CB20;
++constexpr std::uintptr_t kCopySceneCameraCallRva = 0xF5202A;
++constexpr std::uintptr_t kPlayerControlCamHelperRva = 0x8012970;
++constexpr std::uintptr_t kUpdatePlayerControlCamRva = 0xA81FA0;
++constexpr std::uintptr_t kUpdatePlayerControlCamSceneLoadRva = 0xA82204;
++constexpr std::uintptr_t kSceneHeadingRva = 0xA951450;
++constexpr std::uintptr_t kScenePitchRva = 0xA02CFF8;
++constexpr std::uint64_t kMaxFramesWithoutRequest = 30;
++constexpr std::uint64_t kMaxFramesWithoutApplication = 6;
++
++struct alignas(16) EngineCameraPose {
++    float axes[3][4];
++    gta6::ecs::PackedPosition position;
++};
++struct alignas(16) EngineCameraInput {
++    EngineCameraPose pose;
++    std::byte lensFields[0x10];
++    float fovDegrees;
++    std::byte extraFields[0x5C];
++};
++static_assert(offsetof(EngineCameraPose, position) == 0x30);
++static_assert(sizeof(EngineCameraPose) == 0x40);
++static_assert(offsetof(EngineCameraInput, fovDegrees) == 0x50);
++static_assert(sizeof(EngineCameraInput) == 0xB0);
++
++struct alignas(16) RenderVector {
++    float lane[4];
++};
++struct alignas(16) FrustumTransform {
++    RenderVector right, up, backward, origin;
++};
++
++using BuildFrame = void (*)();
++using PrepareScene = void (*)(const EngineCameraPose*, float, float, const RenderVector*);
++using BuildFrustum = void (*)(void*, const FrustumTransform*, const RenderVector*, const RenderVector*,
++                              const RenderVector*, const RenderVector*);
++using ApplyView = void (*)(void*, const EngineCameraInput*);
++using PublishSceneCamera = void (*)(const EngineCameraInput*);
++using UpdatePlayerControlCam = void (*)(void*);
++BuildFrame originalBuildFrame = nullptr;
++PrepareScene originalPrepareScene = nullptr;
++BuildFrustum originalBuildFrustum = nullptr;
++ApplyView originalApply = nullptr;
++PublishSceneCamera originalPublishSceneCamera = nullptr;
++UpdatePlayerControlCam originalUpdatePlayerControlCam = nullptr;
++std::uintptr_t imageBase = 0;
++
++SRWLOCK viewLock = SRWLOCK_INIT;
++CoopCameraView requestedView{};
++bool hasRequestedView = false;
++std::uint64_t gameplayFrame = 0;
++std::uint64_t requestedOnFrame = 0;
++std::uint64_t generation = 0;
++CoopCameraView sceneView{};
++bool hasSceneView = false;
++CoopCameraView appliedView{};
++bool hasAppliedView = false;
++std::uint64_t appliedOnFrame = 0;
++std::atomic<bool> observedPublication{false};
++std::atomic<bool> observedFrustumUpdate{false};
++std::atomic<bool> observedSceneUpdate{false};
++std::atomic<bool> observedControlHeadingOverride{false};
++
++struct FrameView {
++    CoopCameraView view;
++    std::uint64_t generation;
++    std::uint64_t frameNumber;
++};
++thread_local const FrameView* currentFrame = nullptr;
++
++void ClearView() {
++    hasRequestedView = false;
++    hasSceneView = false;
++    hasAppliedView = false;
++    ++generation;
++}
++
++bool HasRecentApplication() {
++    return hasAppliedView && gameplayFrame - appliedOnFrame <= kMaxFramesWithoutApplication;
++}
++
++std::int32_t Publish(const CoopCameraView* view, CoopCameraView* rendered) {
++    if (view) {
++        for (const auto& row : view->pose) {
++            for (float value : row) {
++                if (!std::isfinite(value)) return SHVI_E_INVALID_ARG;
++            }
++        }
++        const auto& position = view->pose[3];
++        if (std::abs(position[0]) >= 1000000.0f || std::abs(position[1]) >= 1000000.0f ||
++            !(view->fovDegrees >= 30.0f && view->fovDegrees <= 90.0f)) return SHVI_E_INVALID_ARG;
++    }
++
++    AcquireSRWLockExclusive(&viewLock);
++    if (view) {
++        requestedView = *view;
++        hasRequestedView = true;
++        requestedOnFrame = gameplayFrame;
++    } else {
++        ClearView();
++    }
++    const bool recentlyApplied = HasRecentApplication();
++    if (recentlyApplied && rendered) *rendered = appliedView;
++    ReleaseSRWLockExclusive(&viewLock);
++    if (!view) return SHVI_OK;
++    return recentlyApplied ? kCoopViewApplied : SHVI_E_NOT_READY;
++}
++
++void SetPose(EngineCameraPose& pose, const CoopCameraView& view) {
++    std::memcpy(pose.axes, view.pose, sizeof(pose.axes));
++    const auto& position = view.pose[3];
++    pose.position = gta6::ecs::Encode({position[0], position[1], position[2]});
++}
++
++void PublishGameplaySceneCamera(const EngineCameraInput* input) {
++    if (!input ||
++        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) != imageBase + kPublishSceneCameraCallRva + 5) {
++        originalPublishSceneCamera(input);
++        return;
++    }
++
++    CoopCameraView view{};
++    AcquireSRWLockShared(&viewLock);
++    const bool haveView = hasRequestedView;
++    const auto requestGeneration = generation;
++    if (haveView) view = requestedView;
++    ReleaseSRWLockShared(&viewLock);
++    if (!haveView) {
++        originalPublishSceneCamera(input);
++        return;
++    }
++
++    // Both locomotion and the scene read the result of this game's update.
++    // Supply the shared pose before it derives heading and camera history.
++    EngineCameraInput adjusted = *input;
++    SetPose(adjusted.pose, view);
++    adjusted.fovDegrees = view.fovDegrees;
++    originalPublishSceneCamera(&adjusted);
++
++    AcquireSRWLockExclusive(&viewLock);
++    if (generation == requestGeneration) {
++        sceneView = view;
++        hasSceneView = true;
++    }
++    ReleaseSRWLockExclusive(&viewLock);
++    if (!observedSceneUpdate.exchange(true, std::memory_order_relaxed)) {
++        SHVI_LOG("coop camera: scene camera and player heading published from the shared pose");
++    }
++}
++
++void UpdateGameplayControlCamera(void* helper) {
++    originalUpdatePlayerControlCam(helper);
++    if (!helper ||
++        helper != *reinterpret_cast<void* const*>(imageBase + kPlayerControlCamHelperRva)) {
++        return;
++    }
++
++    AcquireSRWLockShared(&viewLock);
++    const bool active = hasSceneView;
++    ReleaseSRWLockShared(&viewLock);
++    if (!active) return;
++
++    // When an internal override slot (0..7) activates in CPlayerControlCameraHelper,
++    // it replaces the player's movement heading with a latched or native-camera angle
++    // instead of the published scene heading. Keep locomotion locked to the shared pose.
++    const float heading = *reinterpret_cast<const float*>(imageBase + kSceneHeadingRva);
++    const float pitch = *reinterpret_cast<const float*>(imageBase + kScenePitchRva);
++    if (!std::isfinite(heading) || !std::isfinite(pitch)) return;
++
++    auto* bytes = static_cast<std::byte*>(helper);
++    const auto activeSlot = *reinterpret_cast<const std::int32_t*>(bytes + 0x5C);
++    if (activeSlot >= 0 && activeSlot <= 7 &&
++        !observedControlHeadingOverride.exchange(true, std::memory_order_relaxed)) {
++        SHVI_LOG("coop camera: overrode player control heading slot %d with shared scene heading", activeSlot);
++    }
++    *reinterpret_cast<float*>(bytes + 0x68) = heading;
++    *reinterpret_cast<float*>(bytes + 0x6C) = pitch;
++    *reinterpret_cast<float*>(bytes + 0x70) = heading;
++    *reinterpret_cast<float*>(bytes + 0x74) = pitch;
++    *reinterpret_cast<float*>(bytes + 0x78) = heading;
++    *reinterpret_cast<float*>(bytes + 0x7C) = pitch;
++}
++
++void BuildGameplayFrame() {
++    FrameView frame{};
++    AcquireSRWLockExclusive(&viewLock);
++    ++gameplayFrame;
++    if (hasRequestedView && gameplayFrame - requestedOnFrame > kMaxFramesWithoutRequest) {
++        ClearView();
++    }
++    const bool haveView = hasSceneView;
++    if (haveView) frame = {sceneView, generation, gameplayFrame};
++    ReleaseSRWLockExclusive(&viewLock);
++
++    // Keep one pose per frame even when the script publishes a new one mid-frame.
++    const auto* previousFrame = currentFrame;
++    currentFrame = haveView ? &frame : nullptr;
++    originalBuildFrame();
++    currentFrame = previousFrame;
++}
++
++void PrepareGameplayScene(const EngineCameraPose* pose, float fov, float lensScale, const RenderVector* focus) {
++    if (!currentFrame ||
++        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) != imageBase + kPrepareSceneCallRva + 5) {
++        originalPrepareScene(pose, fov, lensScale, focus);
++        return;
++    }
++    EngineCameraPose adjusted{};
++    SetPose(adjusted, currentFrame->view);
++    const float sharedFov = currentFrame->view.fovDegrees;
++    if (lensScale != 1.0f) {
++        const auto sceneLensScale = reinterpret_cast<float (*)(float)>(imageBase + kSceneLensScaleRva);
++        lensScale = sceneLensScale(sharedFov);
++    }
++    originalPrepareScene(&adjusted, sharedFov, lensScale, focus);
++}
++
++void BuildGameplayFrustum(void* output, const FrustumTransform* transform, const RenderVector* horizontal,
++                          const RenderVector* vertical, const RenderVector* nearPlane, const RenderVector* options) {
++    if (!currentFrame ||
++        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) != imageBase + kBuildFrustumCallRva + 5 ||
++        !(vertical->lane[0] > 0.0f) || !std::isfinite(horizontal->lane[0]) ||
++        !std::isfinite(vertical->lane[0])) {
++        originalBuildFrustum(output, transform, horizontal, vertical, nearPlane, options);
++        return;
++    }
++
++    // This pass takes a different transform layout: right, up, -forward and world origin.
++    FrustumTransform adjusted = *transform;
++    const auto& view = currentFrame->view;
++    for (int n = 0; n < 3; ++n) {
++        adjusted.right.lane[n] = view.pose[0][n];
++        adjusted.up.lane[n] = view.pose[2][n];
++        adjusted.backward.lane[n] = -view.pose[1][n];
++        adjusted.origin.lane[n] = view.pose[3][n];
++    }
++    // The original pass uses 70% of the vertical angle and folds an extra
++    // horizontal scale into its aspect ratio. Preserve both adjustments.
++    constexpr float kFrustumDegreesToRadians = 0.00610865233f;
++    const float tanHalfFov = std::tan(view.fovDegrees * kFrustumDegreesToRadians);
++    const float horizontalScale = horizontal->lane[0] / vertical->lane[0];
++    const float tanHalfHorizontalFov = horizontalScale * tanHalfFov;
++    const RenderVector sharedVertical{{tanHalfFov, tanHalfFov, tanHalfFov, tanHalfFov}};
++    const RenderVector sharedHorizontal{{tanHalfHorizontalFov, tanHalfHorizontalFov,
++                                         tanHalfHorizontalFov, tanHalfHorizontalFov}};
++    originalBuildFrustum(output, &adjusted, &sharedHorizontal, &sharedVertical, nearPlane, options);
++    if (!observedFrustumUpdate.exchange(true, std::memory_order_relaxed)) {
++        SHVI_LOG("coop camera: scene frustum synchronized with the shared view");
++    }
++}
++
++void ApplyGameplayView(void* owner, const EngineCameraInput* input) {
++    if (!owner || !input ||
++        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) != imageBase + kPublishCallRva + 5 ||
++        owner != *reinterpret_cast<void* const*>(imageBase + kMainViewportOwnerRva)) {
++        originalApply(owner, input);
++        return;
++    }
++
++    if (!observedPublication.exchange(true, std::memory_order_relaxed)) {
++        SHVI_LOG("coop camera: main gameplay viewport publication observed");
++    }
++
++    if (!currentFrame) {
++        originalApply(owner, input);
++        return;
++    }
++
++    // The caller owns this input state. The engine still computes clipping,
++    // projection and the published viewport from our temporary copy.
++    EngineCameraInput adjusted = *input;
++    SetPose(adjusted.pose, currentFrame->view);
++    adjusted.fovDegrees = currentFrame->view.fovDegrees;
++    originalApply(owner, &adjusted);
++
++    AcquireSRWLockExclusive(&viewLock);
++    if (currentFrame->generation == generation &&
++        (!hasAppliedView || currentFrame->frameNumber >= appliedOnFrame)) {
++        appliedView = currentFrame->view;
++        appliedOnFrame = currentFrame->frameNumber;
++        hasAppliedView = true;
++    }
++    ReleaseSRWLockExclusive(&viewLock);
++}
++
++void Bind(EngineTable& table, std::uintptr_t base, std::size_t size) {
++    constexpr std::uint8_t framePrefix[]{0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
++                                         0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00};
++    constexpr std::uint8_t scenePrefix[]{0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x01, 0x00, 0x00};
++    constexpr std::uint8_t frustumPrefix[]{0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00};
++    constexpr std::uint8_t applyPrefix[]{0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
++                                         0x48, 0x81, 0xEC, 0x90, 0x01, 0x00, 0x00};
++    constexpr std::uint8_t prepareCall[]{0xE8, 0x0A, 0x4E, 0x74, 0x00};
++    constexpr std::uint8_t frustumCall[]{0xE8, 0x67, 0x00, 0x00, 0x00};
++    constexpr std::uint8_t publishCall[]{0xE8, 0xE5, 0x05, 0xE5, 0xFB};
++    constexpr std::uint8_t lensPrefix[]{0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x59, 0x05};
++    constexpr std::uint8_t sceneCameraPrefix[]{0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00};
++    constexpr std::uint8_t sceneCameraCall[]{0xE8, 0x8B, 0x51, 0x2E, 0x00};
++    constexpr std::uint8_t sceneCameraCopy[]{0xE8, 0x81, 0xD8, 0x45, 0x04};
++    constexpr std::uint8_t updateControlPrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xCE};
++    constexpr std::uint8_t updateControlSceneLoad[]{0xC5, 0xFA, 0x10, 0x05, 0x44, 0xF2, 0xEC, 0x09};
++    const auto matches = [base](std::uintptr_t rva, const auto& bytes) {
++        return std::memcmp(reinterpret_cast<const void*>(base + rva), bytes, sizeof(bytes)) == 0;
++    };
++    if (size < kSceneHeadingRva + sizeof(float) ||
++        !matches(kBuildFrameRva, framePrefix) || !matches(kPrepareSceneRva, scenePrefix) ||
++        !matches(kBuildFrustumRva, frustumPrefix) || !matches(kApplyViewRva, applyPrefix) ||
++        !matches(kPrepareSceneCallRva, prepareCall) || !matches(kBuildFrustumCallRva, frustumCall) ||
++        !matches(kPublishCallRva, publishCall) || !matches(kSceneLensScaleRva, lensPrefix) ||
++        !matches(kPublishSceneCameraRva, sceneCameraPrefix) ||
++        !matches(kPublishSceneCameraCallRva, sceneCameraCall) ||
++        !matches(kCopySceneCameraCallRva, sceneCameraCopy) ||
++        !matches(kUpdatePlayerControlCamRva, updateControlPrefix) ||
++        !matches(kUpdatePlayerControlCamSceneLoadRva, updateControlSceneLoad)) {
++        SHVI_LOG("coop camera: gameplay frame signature mismatch");
++        return;
++    }
++
++    imageBase = base;
++    const auto createHook = [base](std::uintptr_t rva, auto detour, auto& original) {
++        void* trampoline = nullptr;
++        const auto result = MH_CreateHook(reinterpret_cast<void*>(base + rva),
++                                          reinterpret_cast<void*>(detour), &trampoline);
++        original = reinterpret_cast<decltype(detour)>(trampoline);
++        if (result != MH_OK) {
++            SHVI_LOG("coop camera: could not hook RVA %llX (%s)",
++                     static_cast<unsigned long long>(rva), MH_StatusToString(result));
++        }
++        return result;
++    };
++    auto status = createHook(kBuildFrameRva, &BuildGameplayFrame, originalBuildFrame);
++    if (status == MH_OK) status = createHook(kPrepareSceneRva, &PrepareGameplayScene, originalPrepareScene);
++    if (status == MH_OK) status = createHook(kBuildFrustumRva, &BuildGameplayFrustum, originalBuildFrustum);
++    if (status == MH_OK) status = createHook(kApplyViewRva, &ApplyGameplayView, originalApply);
++    if (status == MH_OK) status = createHook(kPublishSceneCameraRva, &PublishGameplaySceneCamera, originalPublishSceneCamera);
++    if (status == MH_OK) status = createHook(kUpdatePlayerControlCamRva, &UpdateGameplayControlCamera, originalUpdatePlayerControlCam);
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kPrepareSceneRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kBuildFrustumRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kApplyViewRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kBuildFrameRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kPublishSceneCameraRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kUpdatePlayerControlCamRva));
++    if (status == MH_OK) status = MH_ApplyQueued();
++    if (status != MH_OK) {
++        for (const auto rva : {kBuildFrameRva, kPrepareSceneRva, kBuildFrustumRva, kApplyViewRva,
++                               kPublishSceneCameraRva, kUpdatePlayerControlCamRva}) {
++            MH_QueueDisableHook(reinterpret_cast<void*>(base + rva));
++        }
++        MH_ApplyQueued();
++        SHVI_LOG("coop camera: gameplay frame hook failed (%d)", static_cast<int>(status));
++        return;
++    }
++
++    table.Bind<std::int32_t(const CoopCameraView*, CoopCameraView*)>(
++        EngineHash("VI_COOP_SCENE_CAMERA"), &Publish);
++    SHVI_LOG("coop camera: scene camera, control heading and viewport hooks installed");
++}
++
++void Disable() {
++    Publish(nullptr, nullptr);
++    if (!imageBase) return;
++    for (const auto rva : {kBuildFrameRva, kPrepareSceneRva, kBuildFrustumRva, kApplyViewRva,
++                           kPublishSceneCameraRva, kUpdatePlayerControlCamRva}) {
++        MH_QueueDisableHook(reinterpret_cast<void*>(imageBase + rva));
++    }
++    MH_ApplyQueued();
++}
++} // namespace coop_camera
+diff --git a/src/games/gta6/coop_camera_view.h b/src/games/gta6/coop_camera_view.h
+new file mode 100644
+index 0000000..f30585d
+--- /dev/null
++++ b/src/games/gta6/coop_camera_view.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++// Passed synchronously from the co-op plugin to the hosted game profile.
++// Rows use world-space right, forward, up and position, respectively.
++struct alignas(16) CoopCameraView {
++    float pose[4][4];
++    float fovDegrees;
++};
++
++// The invoker returns a zero-filled result when an engine call fails.
++inline constexpr int kCoopViewApplied = 1;
+diff --git a/src/games/gta6/coop_vehicle_bridge.inl b/src/games/gta6/coop_vehicle_bridge.inl
+new file mode 100644
+index 0000000..57e5607
+--- /dev/null
++++ b/src/games/gta6/coop_vehicle_bridge.inl
+@@ -0,0 +1,459 @@
++// Direct 1:1 co-op vehicle control bridge for GTA VI (Scarlett 1794606036).
++// Included inside anonymous namespace in gta6_profile.cpp after CoopCameraBridge.
++namespace coop_vehicle {
++
++constexpr std::uintptr_t kComputeVehCtrlRva   = 0x2CD640;
++constexpr std::uintptr_t kVehPhysicsTickRva  = 0x518C6F0;
++constexpr std::uintptr_t kSetPropRva         = 0x5299A50;
++constexpr std::uintptr_t kGetVehCtrlCompRva  = 0x4EC2D10;
++constexpr std::uintptr_t kBoxFloatRva        = 0x4EC2E30;
++constexpr std::uintptr_t kGetDriverPedRva    = 0x4EB3750;
++constexpr std::uintptr_t kIsPlayerPedRva     = 0x4E238F0;
++constexpr std::uintptr_t kIsPlayerPedAltRva  = 0x4DA28F0;
++constexpr std::uintptr_t kGetPlayerInfoRva   = 0x50718C0;
++constexpr std::uintptr_t kCommitCtrlRva      = 0x51D7140;
++constexpr std::uintptr_t kPlayerInfoRva      = 0xAB778D0;
++
++constexpr std::uint32_t kPropSteer       = 0x74D5E091u;
++constexpr std::uint32_t kPropThrottle    = 0xEA0151DCu;
++constexpr std::uint32_t kPropBrake       = 0x0E83633Cu;
++constexpr std::uint32_t kPropHandbrake   = 0x281E61A5u;
++constexpr std::uint32_t kPropAiBrake     = 0x3F4BB8CCu;
++constexpr std::uint32_t kPropAiHandbrake = 0xCB2448C6u;
++constexpr std::uint32_t kPropBrakeLights = 0x72510704u;
++constexpr std::uint32_t kPropWriteFlags  = 0u;
++constexpr std::uint64_t kMaxStaleMs      = 350ull;
++
++using EntityResolveFn  = void* (*)(const std::uint64_t* ref);
++using ComputeVehCtrlFn  = std::uintptr_t (*)(void* veh, void* controlOut);
++using VehPhysicsTickFn  = void (*)(void* vehPhysicsComp, float dt);
++using SetVehPropFn      = std::uintptr_t (*)(void* vehCtrlComp, std::uint64_t propTag,
++                                            const std::uint64_t* boxedVal,
++                                            std::uint32_t flags, std::uint32_t extra);
++using GetVehCtrlCompFn  = void* (*)(std::uint32_t entityId);
++using GetDriverPedFn    = void* (*)(std::uint32_t vehEntityId);
++using BoxFloatFn        = void (*)(std::uint64_t* outBoxed, float val);
++using IsPlayerPedFn     = std::uint8_t (*)(std::uint32_t entityId);
++using GetPlayerInfoFn   = void* (*)(void* ped, std::uint8_t checkAlive);
++using CommitCtrlFn      = std::uint8_t (*)(void* vehCtrlComp);
++
++inline std::uintptr_t imageBase = 0;
++inline EntityResolveFn entityResolveFn = nullptr;
++inline ComputeVehCtrlFn originalComputeVehCtrl = nullptr;
++inline VehPhysicsTickFn originalVehPhysicsTick = nullptr;
++inline SetVehPropFn originalSetVehProp = nullptr;
++inline GetVehCtrlCompFn getVehCtrlComp = nullptr;
++inline GetDriverPedFn getDriverPed = nullptr;
++inline BoxFloatFn boxFloat = nullptr;
++inline IsPlayerPedFn originalIsPlayerPed = nullptr;
++inline IsPlayerPedFn originalIsPlayerPedAlt = nullptr;
++inline GetPlayerInfoFn originalGetPlayerInfo = nullptr;
++inline CommitCtrlFn originalCommitCtrl = nullptr;
++
++inline SRWLOCK stateLock = SRWLOCK_INIT;
++inline std::atomic<void*> activeCtrlCompFast{nullptr};
++inline void* activeVehPtr = nullptr;
++inline std::uint32_t activeDriverId = 0;
++inline CoopVehicleControl activeCtrl{};
++inline std::uint64_t lastPublishMs = 0;
++inline std::atomic<bool> observedApply{false};
++inline std::atomic<bool> observedBlock{false};
++inline bool hooksInstalled = false;
++
++inline thread_local bool t_inCoopWrite = false;
++inline thread_local std::uint32_t t_spoofDriverEntityId = 0;
++
++inline float ClampAxis(float v, float lo, float hi) {
++    if (!std::isfinite(v)) return 0.0f;
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
++inline void* SehResolveEntity(EntityResolveFn fn, const std::uint64_t* ref) {
++    __try {
++        return fn ? fn(ref) : nullptr;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return nullptr;
++    }
++}
++
++inline void* SehReadVehFromComp(const void* physComp) {
++    __try {
++        if (!physComp) return nullptr;
++        const auto raw = *reinterpret_cast<const std::uintptr_t*>(static_cast<const std::byte*>(physComp) + 8);
++        return reinterpret_cast<void*>(raw & ~static_cast<std::uintptr_t>(0xFull));
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return nullptr;
++    }
++}
++
++inline bool SehReadEntityId(const void* veh, std::uint32_t* outId) {
++    __try {
++        if (!veh || !outId) return false;
++        *outId = *reinterpret_cast<const std::uint32_t*>(static_cast<const std::byte*>(veh) + 0x9C);
++        return *outId != 0;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return false;
++    }
++}
++
++inline void* SehGetVehCtrlComp(GetVehCtrlCompFn fn, std::uint32_t entityId) {
++    __try {
++        return fn ? fn(entityId) : nullptr;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return nullptr;
++    }
++}
++
++inline void* SehGetDriverPed(GetDriverPedFn fn, std::uint32_t vehEntityId) {
++    __try {
++        return fn ? fn(vehEntityId) : nullptr;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return nullptr;
++    }
++}
++
++inline bool SehMatchEntityId(const void* ped, std::uint32_t expectedId) {
++    std::uint32_t pedId = 0;
++    return SehReadEntityId(ped, &pedId) && pedId == expectedId;
++}
++
++inline void ClearActiveLocked() {
++    activeVehPtr = nullptr;
++    activeDriverId = 0;
++    activeCtrl = {};
++    lastPublishMs = 0;
++    activeCtrlCompFast.store(nullptr, std::memory_order_release);
++}
++
++inline void ClearActive() {
++    AcquireSRWLockExclusive(&stateLock);
++    ClearActiveLocked();
++    ReleaseSRWLockExclusive(&stateLock);
++}
++
++inline void WriteFloatProp(void* comp, std::uint32_t propHash, float val) {
++    std::uint64_t boxed = 0;
++    boxFloat(&boxed, val);
++    originalSetVehProp(comp, static_cast<std::uint64_t>(propHash) << 32, &boxed, kPropWriteFlags, 0u);
++}
++
++inline void SehForceCtrlCommitBit(void* comp) {
++    __try {
++        if (comp) {
++            *(static_cast<std::uint8_t*>(comp) + 0xF9) |= 1u;
++        }
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++    }
++}
++
++inline bool IsDriveControlProp(std::uint32_t hash) {
++    return hash == kPropSteer || hash == kPropThrottle || hash == kPropBrake ||
++           hash == kPropHandbrake || hash == kPropAiBrake ||
++           hash == kPropAiHandbrake || hash == kPropBrakeLights;
++}
++
++inline std::uint32_t ResolveActiveSpoofId(void* veh) {
++    if (!veh || activeCtrlCompFast.load(std::memory_order_relaxed) == nullptr) {
++        return 0;
++    }
++    std::uint32_t driverId = 0;
++    bool stale = false;
++    AcquireSRWLockShared(&stateLock);
++    if (activeVehPtr == veh) {
++        const std::uint64_t nowMs = GetTickCount64();
++        if (nowMs >= lastPublishMs && (nowMs - lastPublishMs) > kMaxStaleMs) {
++            stale = true;
++        } else {
++            driverId = activeDriverId;
++        }
++    }
++    ReleaseSRWLockShared(&stateLock);
++    if (stale) {
++        AcquireSRWLockExclusive(&stateLock);
++        if (activeVehPtr == veh) {
++            const std::uint64_t nowMs = GetTickCount64();
++            if (nowMs >= lastPublishMs && (nowMs - lastPublishMs) > kMaxStaleMs) {
++                ClearActiveLocked();
++            }
++        }
++        ReleaseSRWLockExclusive(&stateLock);
++    }
++    return driverId;
++}
++
++inline std::uint32_t ApplyIfActive(void* veh, const char* sourceName) {
++    void* targetComp = nullptr;
++    std::uint32_t driverId = 0;
++    CoopVehicleControl ctrl{};
++    bool stale = false;
++
++    if (veh && activeCtrlCompFast.load(std::memory_order_relaxed) != nullptr) {
++        AcquireSRWLockShared(&stateLock);
++        if (activeVehPtr == veh) {
++            const std::uint64_t nowMs = GetTickCount64();
++            if (nowMs >= lastPublishMs && (nowMs - lastPublishMs) > kMaxStaleMs) {
++                stale = true;
++            } else {
++                targetComp = activeCtrlCompFast.load(std::memory_order_relaxed);
++                driverId = activeDriverId;
++                ctrl = activeCtrl;
++            }
++        }
++        ReleaseSRWLockShared(&stateLock);
++
++        if (stale) {
++            AcquireSRWLockExclusive(&stateLock);
++            if (activeVehPtr == veh) {
++                const std::uint64_t nowMs = GetTickCount64();
++                if (nowMs >= lastPublishMs && (nowMs - lastPublishMs) > kMaxStaleMs) {
++                    ClearActiveLocked();
++                }
++            }
++            ReleaseSRWLockExclusive(&stateLock);
++        }
++    }
++
++    if (targetComp && originalSetVehProp && boxFloat) {
++        struct WriteGuard {
++            bool prev;
++            WriteGuard() : prev(t_inCoopWrite) { t_inCoopWrite = true; }
++            ~WriteGuard() { t_inCoopWrite = prev; }
++        } guard;
++
++        const float hbVal = ctrl.handbrake ? 1.0f : 0.0f;
++        WriteFloatProp(targetComp, kPropSteer, ctrl.steer);
++        WriteFloatProp(targetComp, kPropThrottle, ctrl.throttle);
++        WriteFloatProp(targetComp, kPropBrake, ctrl.brake);
++        WriteFloatProp(targetComp, kPropAiBrake, ctrl.brake);
++        WriteFloatProp(targetComp, kPropBrakeLights,
++                       (ctrl.brake > 0.02f || ctrl.handbrake != 0) ? 1.0f : 0.0f);
++        WriteFloatProp(targetComp, kPropHandbrake, hbVal);
++        WriteFloatProp(targetComp, kPropAiHandbrake, hbVal);
++        // Set bit 0 at ctrlComp+0xF9 so CommitCtrl flushes staged P2 controls immediately on idle/AI vehicles.
++        SehForceCtrlCommitBit(targetComp);
++
++        if (!observedApply.exchange(true, std::memory_order_relaxed)) {
++            SHVI_LOG("coop vehicle: direct 1:1 driving active via %s (veh=%p drv=%u)",
++                     sourceName, veh, driverId);
++        }
++    }
++    return driverId;
++}
++
++std::uint8_t IsPlayerPedDetour(std::uint32_t entityId) {
++    if (t_spoofDriverEntityId && entityId == t_spoofDriverEntityId) {
++        return 1;
++    }
++    return originalIsPlayerPed(entityId);
++}
++
++std::uint8_t IsPlayerPedAltDetour(std::uint32_t entityId) {
++    if (t_spoofDriverEntityId && entityId == t_spoofDriverEntityId) {
++        return 1;
++    }
++    return originalIsPlayerPedAlt(entityId);
++}
++
++void* GetPlayerInfoDetour(void* ped, std::uint8_t checkAlive) {
++    if (t_spoofDriverEntityId && ped && imageBase && SehMatchEntityId(ped, t_spoofDriverEntityId)) {
++        return reinterpret_cast<void*>(imageBase + kPlayerInfoRva);
++    }
++    return originalGetPlayerInfo(ped, checkAlive);
++}
++
++std::uint8_t CommitCtrlDetour(void* ctrlComp) {
++    void* vehForCommit = nullptr;
++    if (ctrlComp && ctrlComp == activeCtrlCompFast.load(std::memory_order_acquire)) {
++        AcquireSRWLockShared(&stateLock);
++        if (activeCtrlCompFast.load(std::memory_order_relaxed) == ctrlComp) {
++            vehForCommit = activeVehPtr;
++        }
++        ReleaseSRWLockShared(&stateLock);
++    }
++    if (vehForCommit) {
++        ApplyIfActive(vehForCommit, "CommitCtrl");
++    }
++    return originalCommitCtrl(ctrlComp);
++}
++
++std::uintptr_t ComputeVehCtrlDetour(void* veh, void* controlOut) {
++    ApplyIfActive(veh, "ComputeVehCtrl");
++    return originalComputeVehCtrl(veh, controlOut);
++}
++
++void VehPhysicsTickDetour(void* physComp, float dt) {
++    void* veh = SehReadVehFromComp(physComp);
++    const std::uint32_t spoofId = ResolveActiveSpoofId(veh);
++    if (spoofId) {
++        struct SpoofGuard {
++            std::uint32_t prev;
++            explicit SpoofGuard(std::uint32_t id) : prev(t_spoofDriverEntityId) { t_spoofDriverEntityId = id; }
++            ~SpoofGuard() { t_spoofDriverEntityId = prev; }
++        } guard(spoofId);
++        originalVehPhysicsTick(physComp, dt);
++        return;
++    }
++    originalVehPhysicsTick(physComp, dt);
++}
++
++std::uintptr_t SetVehPropDetour(void* comp, std::uint64_t propTag, const std::uint64_t* boxedVal,
++                                std::uint32_t flags, std::uint32_t extra) {
++    if (!t_inCoopWrite && comp &&
++        comp == activeCtrlCompFast.load(std::memory_order_acquire) &&
++        IsDriveControlProp(static_cast<std::uint32_t>(propTag >> 32))) {
++        if (!observedBlock.exchange(true, std::memory_order_relaxed)) {
++            SHVI_LOG("coop vehicle: suppressed external drive-control write on active P2 vehicle");
++        }
++        return 0;
++    }
++    return originalSetVehProp(comp, propTag, boxedVal, flags, extra);
++}
++
++std::int32_t Publish(const CoopVehicleControl* input) {
++    if (!hooksInstalled || !input || !input->enabled || (!input->vehLo && !input->vehHi)) {
++        ClearActive();
++        return 0;
++    }
++    if (!entityResolveFn || !getVehCtrlComp) {
++        ClearActive();
++        return 0;
++    }
++
++    const std::uint64_t ref[2]{input->vehLo, input->vehHi};
++    void* veh = SehResolveEntity(entityResolveFn, ref);
++    if (!veh) {
++        ClearActive();
++        return 0;
++    }
++
++    std::uint32_t entityId = 0;
++    if (!SehReadEntityId(veh, &entityId)) {
++        ClearActive();
++        return 0;
++    }
++
++    void* ctrlComp = SehGetVehCtrlComp(getVehCtrlComp, entityId);
++    if (!ctrlComp) {
++        ClearActive();
++        return 0;
++    }
++
++    std::uint32_t driverId = 0;
++    void* driverPed = SehGetDriverPed(getDriverPed, entityId);
++    if (driverPed) SehReadEntityId(driverPed, &driverId);
++
++    CoopVehicleControl clean = *input;
++    clean.steer = ClampAxis(clean.steer, -1.0f, 1.0f);
++    clean.throttle = ClampAxis(clean.throttle, -1.0f, 1.0f);
++    clean.brake = ClampAxis(clean.brake, 0.0f, 1.0f);
++    clean.handbrake = clean.handbrake ? 1u : 0u;
++    clean.enabled = 1u;
++
++    AcquireSRWLockExclusive(&stateLock);
++    activeVehPtr = veh;
++    activeDriverId = driverId;
++    activeCtrl = clean;
++    lastPublishMs = GetTickCount64();
++    activeCtrlCompFast.store(ctrlComp, std::memory_order_release);
++    ReleaseSRWLockExclusive(&stateLock);
++    return kCoopVehicleApplied;
++}
++
++void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResolveFn resolveFn) {
++    constexpr std::uint8_t computePrefix[]{0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
++                                           0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
++    constexpr std::uint8_t physTickPrefix[]{0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
++                                            0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
++    constexpr std::uint8_t setPropPrefix[]{0x48, 0x83, 0xEC, 0x38, 0x8B, 0x44,
++                                           0x24, 0x60, 0x4D, 0x8B, 0x10, 0x4C};
++    constexpr std::uint8_t getCompPrefix[]{0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E,
++                                           0x00, 0x3D, 0x00, 0x00, 0x04, 0x00};
++    constexpr std::uint8_t boxFloatPrefix[]{0xC5, 0xFA, 0x11, 0x09, 0xC7, 0x41,
++                                            0x04, 0x00, 0x00, 0x00, 0x00, 0xC3};
++    constexpr std::uint8_t getDriverPrefix[]{0x48, 0x83, 0xEC, 0x28, 0xE8, 0x27,
++                                             0x00, 0x00, 0x00, 0x48, 0x85, 0xC0};
++    constexpr std::uint8_t isPlayerPrefix[]{0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00,
++                                            0x81, 0xF9, 0xFF, 0xFF, 0x01, 0x00};
++    constexpr std::uint8_t playerInfoPrefix[]{0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
++                                              0x20, 0x8B, 0xB9, 0x9C, 0x00, 0x00};
++
++    const auto matches = [base, size](std::uintptr_t rva, const auto& bytes) {
++        if (rva + sizeof(bytes) > size) return false;
++        return std::memcmp(reinterpret_cast<const void*>(base + rva), bytes, sizeof(bytes)) == 0;
++    };
++
++    if (size < kPlayerInfoRva + 8 ||
++        !matches(kComputeVehCtrlRva, computePrefix) ||
++        !matches(kVehPhysicsTickRva, physTickPrefix) ||
++        !matches(kSetPropRva, setPropPrefix) ||
++        !matches(kGetVehCtrlCompRva, getCompPrefix) ||
++        !matches(kBoxFloatRva, boxFloatPrefix) ||
++        !matches(kGetDriverPedRva, getDriverPrefix) ||
++        !matches(kIsPlayerPedRva, isPlayerPrefix) ||
++        !matches(kIsPlayerPedAltRva, isPlayerPrefix) ||
++        !matches(kGetPlayerInfoRva, playerInfoPrefix) ||
++        !matches(kCommitCtrlRva, computePrefix)) {
++        SHVI_LOG("coop vehicle: engine signature mismatch");
++        return;
++    }
++
++    imageBase = base;
++    entityResolveFn = resolveFn;
++    getVehCtrlComp = reinterpret_cast<GetVehCtrlCompFn>(base + kGetVehCtrlCompRva);
++    getDriverPed = reinterpret_cast<GetDriverPedFn>(base + kGetDriverPedRva);
++    boxFloat = reinterpret_cast<BoxFloatFn>(base + kBoxFloatRva);
++
++    const auto createHook = [base](std::uintptr_t rva, auto detour, auto& original) {
++        void* trampoline = nullptr;
++        const auto result = MH_CreateHook(reinterpret_cast<void*>(base + rva),
++                                          reinterpret_cast<void*>(detour), &trampoline);
++        original = reinterpret_cast<decltype(detour)>(trampoline);
++        if (result != MH_OK) {
++            SHVI_LOG("coop vehicle: could not hook RVA %llX (%s)",
++                     static_cast<unsigned long long>(rva), MH_StatusToString(result));
++        }
++        return result;
++    };
++
++    auto status = createHook(kComputeVehCtrlRva, &ComputeVehCtrlDetour, originalComputeVehCtrl);
++    if (status == MH_OK) status = createHook(kVehPhysicsTickRva, &VehPhysicsTickDetour, originalVehPhysicsTick);
++    if (status == MH_OK) status = createHook(kIsPlayerPedRva, &IsPlayerPedDetour, originalIsPlayerPed);
++    if (status == MH_OK) status = createHook(kIsPlayerPedAltRva, &IsPlayerPedAltDetour, originalIsPlayerPedAlt);
++    if (status == MH_OK) status = createHook(kGetPlayerInfoRva, &GetPlayerInfoDetour, originalGetPlayerInfo);
++    if (status == MH_OK) status = createHook(kCommitCtrlRva, &CommitCtrlDetour, originalCommitCtrl);
++    if (status == MH_OK) status = createHook(kSetPropRva, &SetVehPropDetour, originalSetVehProp);
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kSetPropRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kIsPlayerPedRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kIsPlayerPedAltRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kGetPlayerInfoRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kCommitCtrlRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kComputeVehCtrlRva));
++    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kVehPhysicsTickRva));
++    if (status == MH_OK) status = MH_ApplyQueued();
++    if (status != MH_OK) {
++        for (const auto rva : {kComputeVehCtrlRva, kVehPhysicsTickRva, kIsPlayerPedRva,
++                               kIsPlayerPedAltRva, kGetPlayerInfoRva, kCommitCtrlRva, kSetPropRva}) {
++            MH_QueueDisableHook(reinterpret_cast<void*>(base + rva));
++        }
++        MH_ApplyQueued();
++        SHVI_LOG("coop vehicle: hook installation failed (%d)", static_cast<int>(status));
++        return;
++    }
++
++    hooksInstalled = true;
++    table.Bind<std::int32_t(const CoopVehicleControl*)>(EngineHash("VI_COOP_VEHICLE_CONTROL"), &Publish);
++    SHVI_LOG("coop vehicle: direct 1:1 vehicle control hooks installed");
++}
++
++void Disable() {
++    hooksInstalled = false;
++    ClearActive();
++    if (!imageBase) return;
++    for (const auto rva : {kComputeVehCtrlRva, kVehPhysicsTickRva, kIsPlayerPedRva,
++                           kIsPlayerPedAltRva, kGetPlayerInfoRva, kCommitCtrlRva, kSetPropRva}) {
++        MH_QueueDisableHook(reinterpret_cast<void*>(imageBase + rva));
++    }
++    MH_ApplyQueued();
++}
++
++} // namespace coop_vehicle
+diff --git a/src/games/gta6/coop_vehicle_view.h b/src/games/gta6/coop_vehicle_view.h
+new file mode 100644
+index 0000000..8665721
+--- /dev/null
++++ b/src/games/gta6/coop_vehicle_view.h
+@@ -0,0 +1,16 @@
++#pragma once
++#include <cstdint>
++
++struct alignas(16) CoopVehicleControl {
++    std::uint64_t vehLo;
++    std::uint64_t vehHi;
++    float steer;            // Normalized [-1.0 .. +1.0]: +1.0 full left (CCW), -1.0 full right (CW)
++    float throttle;         // Normalized [-1.0 .. +1.0]: positive = gas, negative = reverse
++    float brake;            // Normalized [0.0 .. +1.0]: footbrake
++    std::uint8_t handbrake; // 0 = released, 1 = engaged
++    std::uint8_t enabled;   // 0 = clear/release override, 1 = active
++    std::uint8_t reserved[2];
++};
++
++inline constexpr std::int32_t kCoopVehicleApplied = 1;
++inline constexpr std::int32_t kCoopVehicleUnbound = 0;
+diff --git a/src/games/gta6/gta6_profile.cpp b/src/games/gta6/gta6_profile.cpp
+index 866f28b..9b90a32 100644
+--- a/src/games/gta6/gta6_profile.cpp
++++ b/src/games/gta6/gta6_profile.cpp
+@@ -37,6 +37,10 @@
+ // Engine functions are bound by signature through core/engine_call.h; RAGE
+ // handlers will join them once the VM's native dispatch is found.
+ #include "core/engine_call.h"
++#include "coop_camera_view.h"
++#include "coop_vehicle_view.h"
++#include <cmath>
++#include <cstring>
+ #include "core/game_profile.h"
+ #include "core/log.h"
+ #include "core/pattern.h"
+@@ -1564,6 +1568,15 @@ bool IsMainStoryTick() {
+     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+ }
+ 
++#include "coop_camera_bridge.inl"
++#include "coop_vehicle_bridge.inl"
++
++std::int32_t DuoRequestOwner() {
++    if (SehOwnerMayCreate()) return 1;
++    g_wantOwnerTick.store(true,std::memory_order_relaxed);
++    return 0;
++}
++
+ bool IsStoryObject(std::uintptr_t object, std::uint32_t program, std::uint32_t typeIndex) {
+     if (!object) return false;
+     const auto type = *reinterpret_cast<const std::uintptr_t*>(object);
+@@ -2075,6 +2088,8 @@ public:
+         return true;
+     }
+     void RemoveTick() override {
++        coop_vehicle::Disable();
++        coop_camera::Disable();
+         if (physicsFenceTarget) {
+             g_tickThreadId.store(0, std::memory_order_release);  // no new callbacks from the fence
+             MH_DisableHook(physicsFenceTarget);
+@@ -2578,6 +2593,9 @@ private:
+         };
+         NativeBindReport rep = BindNativeTable(t, build_, exe.image.begin, exe.image.size, readId, engine_);
+         if (build_ == 1794606036u && g_call.original) {
++            coop_camera::Bind(engine_, exe.image.begin, exe.image.size);
++            coop_vehicle::Bind(engine_, exe.image.begin, exe.image.size, entityResolve_);
++            engine_.Bind<std::int32_t()>(EngineHash("VI_COOP_REQUEST_PED_OWNER"), &DuoRequestOwner);
+             engine_.Bind<std::uint64_t()>(EngineHash("VI_GET_JASON_VEHICLE_SERVICE"), &JasonVehicleService);
+             engine_.Bind<std::uint32_t(std::uintptr_t)>(EngineHash("VI_GET_JASON_VEHICLE_ITEM_SERIAL"), &JasonVehicleItemSerial);
+         }

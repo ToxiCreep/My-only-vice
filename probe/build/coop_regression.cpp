@@ -175,6 +175,9 @@ int main() {
     menu.Handle(Action::Down);
     auto cameraAction = menu.Handle(Action::Select);
     expect(cameraAction && cameraAction->operation == coop_menu::Operation::Camera, "Camera available.");
+    menu.Handle(Action::Down);
+    auto ammoAction = menu.Handle(Action::Select);
+    expect(ammoAction && ammoAction->operation == coop_menu::Operation::ToggleAmmo, "Ammo toggle follows Camera.");
     shvi::ui::DrawList reticleList;
     coop_menu::Menu::AppendReticle(reticleList, 0.5f, 0.5f, {80, 235, 255, 235}, "P1");
     expect(reticleList.size() == 5, "Reticle helper must emit 4 crosshair ticks and 1 label.");

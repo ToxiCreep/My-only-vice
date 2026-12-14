@@ -22,9 +22,34 @@ if (!clones.empty() && !menuBlocksGameplay && !cinematicView && screenFadedIn &&
             const bool choose=p2.wheel.open && p2.wheel.index>=0 && p2.wheel.index<=int(guest.owned.size());
             const auto id=choose ? (p2.wheel.index ? guest.owned[p2.wheel.index-1] : 0) :
                 clone_effective_weapon(p2,hasGetCurWpn,hasHeldWpn);
+            const bool p1HudHidden = hasP1HudHidden && shvi::invoke<std::int32_t>(kQueryP1HudHidden) != 0;
+            bool p1HudActive = false;
+            if (valid(player)) {
+                static float s_p1Health = -1.f, s_p1Stamina = -1.f;
+                static std::uint32_t s_p1Weapon = 0;
+                static bool s_p1Init = false, s_p1InVeh = false;
+                const float p1H = canHealth ? float(A::GET_ENTITY_HEALTH(player)) : -1.f;
+                const float p1MaxH = canHealth ? float(A::GET_ENTITY_MAX_HEALTH(player,false)) : -1.f;
+                const float p1S = canStamina ? A::_GET_PED_STAMINA(player) : -1.f;
+                std::uint32_t p1W = 0;
+                if (hasGetCurWpn) A::GET_CURRENT_PED_WEAPON(player, shvi_p2u(&p1W), 0, false);
+                const bool p1LowH = std::isfinite(p1H) && std::isfinite(p1MaxH) && p1MaxH > 0.f && p1H > 0.f && p1H <= p1MaxH * .25f;
+                const bool p1Aiming = (hasPlayerFreeAim && A::IS_PLAYER_FREE_AIMING(A::GET_PLAYER_INDEX())) ||
+                                      (hasPedShooting && A::IS_PED_SHOOTING(player));
+                if (s_p1Init) {
+                    p1HudActive = p1LowH || p1Aiming || playerInVeh != s_p1InVeh || p1W != s_p1Weapon ||
+                        (std::isfinite(p1H) && std::isfinite(s_p1Health) && std::fabs(p1H - s_p1Health) >= .5f) ||
+                        (std::isfinite(p1S) && std::isfinite(s_p1Stamina) && std::fabs(p1S - s_p1Stamina) >= .4f);
+                }
+                s_p1Init = true;
+                s_p1Health = p1H;
+                s_p1Stamina = p1S;
+                s_p1Weapon = p1W;
+                s_p1InVeh = playerInVeh;
+            }
             const float hudAlpha=p2.hudFade.update(
                 tNow,dt,curHealth,maxHealth,curStamina,maxStamina,p2.focus,
-                id,meterMode,p2.wasInVeh,p2.wheel.open || p2.wasAiming);
+                id,meterMode,p2.wasInVeh,p2.wheel.open || p2.wasAiming, p1HudActive, p1HudHidden);
             if (hudAlpha > .01f) {
                 auto fade=[&](Color c) -> Color {
                     c.a=static_cast<std::uint8_t>(std::lround(float(c.a)*hudAlpha));
@@ -56,7 +81,14 @@ if (!clones.empty() && !menuBlocksGameplay && !cinematicView && screenFadedIn &&
                 const auto kind=title.find(" (");
                 if (kind!=std::string::npos) title.resize(kind);
                 if (!title.empty() && (choose || meterMode!=2)) {
-                    if (id) title+="   INF";
+                    if (id) {
+                        if (infiniteAmmo) title+="   INF";
+                        else {
+                            const int rem = guest.remaining(id);
+                            const int clip = (p2.clipWeapon == id) ? std::max(0, p2.clipAmmoLeft) : 0;
+                            title += "   " + std::to_string(clip) + "/" + std::to_string(std::max(0, rem));
+                        }
+                    }
                     if (choose) title=std::to_string(p2.wheel.index+1)+"/"+std::to_string(guest.owned.size()+1)+"    "+title;
                     const float y=choose && meterMode==2 ? geometry.row(0) : geometry.row(2)+21.f*py;
                     list.push_back({DrawCmd::Text,right+px,y+py,0,0,fade(ink),title,.31f,font::Bold,Align::Right});

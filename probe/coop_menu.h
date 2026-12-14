@@ -12,7 +12,8 @@ namespace coop_menu {
 
 enum class Operation {
     Create, Remove, Revive, Assign, AssignProtagonist, Reunite, Camera, Transfer, SetTestingTarget,
-    ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter, CycleMeters, LeaveCar, UseOriginal
+    ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter, CycleMeters,
+    LeaveCar, UseOriginal, ToggleAmmo
 };
 enum class SlotState { Empty, Creating, Active, Failed };
 
@@ -76,6 +77,7 @@ struct View {
     bool cameraAvailable = false;
     bool cameraSelected = false;
     unsigned meterMode = 0;
+    bool infiniteAmmo = true;
     bool borrowingEnabled = true;
     bool aimAvailable = false;
     bool clonePickupsEnabled = true;
@@ -89,7 +91,8 @@ struct View {
             clones == other.clones && hasClones == other.hasClones && canLeave == other.canLeave && originalAvailable == other.originalAvailable &&
             canCall == other.canCall && calling == other.calling && callFailed == other.callFailed &&
             removing == other.removing &&
-            cameraAvailable == other.cameraAvailable && cameraSelected == other.cameraSelected && meterMode == other.meterMode &&
+            cameraAvailable == other.cameraAvailable && cameraSelected == other.cameraSelected &&
+            meterMode == other.meterMode && infiniteAmmo == other.infiniteAmmo &&
             borrowingEnabled == other.borrowingEnabled && aimAvailable == other.aimAvailable &&
             clonePickupsEnabled == other.clonePickupsEnabled &&
             sharePickupsEnabled == other.sharePickupsEnabled &&
@@ -135,6 +138,9 @@ public:
                 Button(root, "Camara libre compartida", {Operation::Camera})
                     .Tag(view.cameraSelected ? "Si" : "No", view.cameraSelected ? kTagOn : kTagMuted)
                     .Hint("Gira con el stick derecho de P1. Ctrl+6 para alternar.");
+            Button(root, "Municion P2", {Operation::ToggleAmmo})
+                .Tag(view.infiniteAmmo ? "Infinita" : "Persistente", view.infiniteAmmo ? kTagOn : kStatus)
+                .Hint("Infinita recarga siempre llena. Persistente consume la reserva guardada de P2.");
         } else if (slot.state == SlotState::Creating) root.Section("Creando P2...");
         else Button(root, slot.state == SlotState::Failed ? "Reintentar P2" : "Activar P2", {Operation::Create})
             .Hint("Usa a Lucia si ya esta contigo. Si esta oculta, crea una copia visible.");

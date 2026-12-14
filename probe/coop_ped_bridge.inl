@@ -17,6 +17,7 @@ constexpr std::uintptr_t kCheckJumpOrClimbRva   = 0x0BC11E0;
 constexpr std::uintptr_t kPlayerPedIdWrapRva    = 0x4504480;
 constexpr std::uintptr_t kGetPlayerPedWrapRva   = 0x45013E0;
 constexpr std::uintptr_t kEntityMakeRefRva      = 0x02A6520;
+constexpr std::uintptr_t kHudSingletonPtrRva    = 0x74FC260;
 
 constexpr std::uint64_t kMaxStaleMs = 350ull;
 constexpr std::size_t kControlSize = 0x38C0;
@@ -488,6 +489,13 @@ std::int32_t PublishInteractFocus(const CoopInteractFocus* input) {
     return kCoopInteractApplied;
 }
 
+std::int32_t QueryP1HudHidden() {
+    if (!imageBase) return 0;
+    void* hud = SehReadGlobalPtr(imageBase + kHudSingletonPtrRva);
+    if (!hud) return 0;
+    return SehReadByte(reinterpret_cast<std::uintptr_t>(hud) + 0x460) != 0 ? 1 : 0;
+}
+
 std::int32_t Publish(const CoopPedControl* input) {
     if (!hooksInstalled || !input || !input->enabled || (!input->pedLo && !input->pedHi)) {
         ClearActive();
@@ -642,6 +650,7 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
     EnsureP2ControlReady();
     hooksInstalled = true;
     table.Bind<std::int32_t(const CoopPedControl*)>(EngineHash("VI_COOP_PED_CONTROL"), &Publish);
+    table.Bind<std::int32_t()>(EngineHash("VI_COOP_P1_HUD_HIDDEN"), &QueryP1HudHidden);
     SHVI_LOG("coop ped: direct 1:1 on-foot ped control hooks installed");
 
     // Scoped interaction focus hooks for native vehicle menu & trunk storage on P2.

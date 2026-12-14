@@ -64,10 +64,11 @@
    - `ShareVehicle` y menú de vehículo (`in.vehicleMenu`) habilitados cuando P2 está en cualquier vehículo según su asiento real; cambio de radio (`SKIP_RADIO_FORWARD`, bit 16 `RB`/`5` en `CarControls`) para conductor y copiloto; cajuela de inventario (`guest_context.inl`) habilitada para P2 independientemente de la posición de P1.
    - Verificado en Vodka 0.7.1 (`t2_lab_shvi.log`, 6/6 pasos, **0 fallos/excepciones**): se documentó que `_UI_PROMPT_REGISTER_BEGIN` (`0x44FBAD0`) dereferencia el hilo TLS `+0x1478` en `0x0D3B915` (nulo en ticks de plugin con contexto `none`), por lo que se mantiene el prompt 3D proyectado libre de fallos SEH y se blindó `GET_SCENARIO_POINTS_IN_AREA` para correr solo en suelo firme.
    - Promovido a `F:\GTA VI\DUO Mods` (`Check-DUO.ps1` `EXIT=0`, `ctest` **4/4 Passed**).
-3. **[T3] HUD sincronizado 1:1, munición y Lucía original (`player_lucia`) *(en curso)*:**
-   - Sincronizar fade del HUD minimalista de P2 leyendo el estado real del HUD nativo de P1 en memoria (`0x1474FC260` / lectores verificados).
-   - Toggle de munición de P2 en menú F9 (`Infinita` / `Persistente`, después de los ítems 0..2 requeridos por `coop_regression.cpp`).
-   - Investigación/activación segura de `player_lucia` (`Z=2500`) para interacciones de pareja (*tomarse de la mano*).
+3. **[T3] HUD sincronizado 1:1, munición y Lucía original (`player_lucia`) — COMPLETADO Y PROMOVIDO (14 dic 2026):**
+   - Exposición solo-lectura `VI_COOP_P1_HUD_HIDDEN` en `coop_ped_bridge.inl` leyendo `byte [*(void**)(base + 0x74FC260) + 0x460]` (flag nativo del singleton de HUD `0x178A960`) + seguimiento de actividad de HUD de P1 en `probe/duo_hud.inl` y `duo::HudFade::update` (`probe/duo_core.h`, firma compatible con 11 argumentos).
+   - Toggle `Municion P2` (`Infinita` / `Persistente`) en el menú F9 (`probe/coop_menu.h`, índice posterior a `Camara libre compartida`, preservando `coop_regression.cpp`), persistido en `duo-input.cfg` (`ammo=infinite`/`ammo=persistent`), integrado con `fire_clone_weapon`, `reload_guest`, `SET_PED_INFINITE_AMMO_CLIP` y el contador `clip/reserva` en `probe/duo_hud.inl`.
+   - Verificado `player_lucia` en solo-lectura (`story_partner.inl` / `partner_request.inl` / `duo_interactions.inl`) sin tocar la actriz oculta en `Z=2500`, con liberación limpia de hooks en detach.
+   - Verificado en Vodka 0.7.1 (0 fallos/excepciones), `ctest` **4/4 Passed** y promovido a `F:\GTA VI\DUO Mods` (`Check-DUO.ps1` `EXIT=0`).
 4. **[T4] Publicación y empaquetado final en `ToxiCreep/My-only-vice`:** mantener `patches/scripthook-vi-coop.patch`, `native/build.py`, `F:\GTA VI\DUO Mods` (`Check-DUO.ps1`) y commits limpios sincronizados.
 
 ## 5. Reglas de Trabajo para Colaborar Entre Modelos (ASTRA, Gemini, Opus)

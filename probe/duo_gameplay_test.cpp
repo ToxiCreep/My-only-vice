@@ -515,6 +515,11 @@ int main() {
         CHECK(a == 0.f);
         CHECK(hud.update(10000, .1f, 30.f, 130.f, 41.f, 42.f, 1.f, 0, 0, false, false) > 0.5f);
         CHECK(hud.update(20000, .1f, 30.f, 130.f, 41.f, 42.f, 1.f, 0, 0, false, false) == 1.f);
+        // P1 native HUD hide fades P2 out cleanly; P1 HUD wake brings P2 back in lockstep.
+        for (int i = 0; i < 15; ++i) a = hud.update(20100 + i * 50, .05f, 130.f, 130.f, 42.f, 42.f, 1.f, 0, 0, false, false, false, true);
+        CHECK(a == 0.f);
+        for (int i = 0; i < 5; ++i) a = hud.update(21000 + i * 50, .05f, 130.f, 130.f, 42.f, 42.f, 1.f, 0, 0, false, false, true, false);
+        CHECK(a == 1.f);
     }
     CHECK(duo::refreshDriveAction(9, 0, false, 1000, 990));
     CHECK(!duo::refreshDriveAction(9, 9, false, 1150, 1000));

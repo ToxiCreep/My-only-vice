@@ -244,7 +244,8 @@ struct HudFade {
 
     float update(Time now, float seconds, float curHealth, float maxHealth,
                  float curStamina, float maxStamina, float curFocus,
-                 Key curWeapon, int curMeterMode, bool curInVeh, bool keepOpen) {
+                 Key curWeapon, int curMeterMode, bool curInVeh, bool keepOpen,
+                 bool p1HudActive = false, bool p1HudHidden = false) {
         const bool healthValid = std::isfinite(curHealth) && curHealth >= 0.f;
         const bool staminaValid = std::isfinite(curStamina) && curStamina >= 0.f;
         const bool focusValid = std::isfinite(curFocus) && curFocus >= 0.f;
@@ -255,8 +256,9 @@ struct HudFade {
             curWeapon != weapon || curMeterMode != meterMode || curInVeh != inVehicle;
         const bool lowHealth = healthValid && std::isfinite(maxHealth) && maxHealth > 0.f &&
             curHealth > 0.f && curHealth <= maxHealth * .25f;
-        const bool changing = changed || lowHealth || keepOpen;
-        if (changing) holdUntil = now + 3600;
+        const bool changing = changed || lowHealth || keepOpen || p1HudActive;
+        if (changing && !p1HudHidden) holdUntil = now + 3600;
+        if (p1HudHidden && !keepOpen) holdUntil = 0;
         initialized = true;
         if (healthValid) health = curHealth;
         if (staminaValid) stamina = curStamina;
@@ -265,7 +267,7 @@ struct HudFade {
         meterMode = curMeterMode;
         inVehicle = curInVeh;
         const float dt = std::clamp(seconds, 0.f, .1f);
-        if (keepOpen || now < holdUntil) alpha = approach(alpha, 1.f, dt / .16f);
+        if (!p1HudHidden && (keepOpen || now < holdUntil)) alpha = approach(alpha, 1.f, dt / .16f);
         else alpha = approach(alpha, 0.f, dt / .55f);
         return alpha;
     }

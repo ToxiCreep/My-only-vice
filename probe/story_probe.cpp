@@ -479,7 +479,8 @@ InputDevice input_preference_device(int value) {
     return value >= 2 && value <= 5 ? kControllerSlots[value - 2] : InputDevice::None;
 }
 
-void read_input_preferences(InputDevice& protagonist, std::array<ClonePreferences, kMaxClones>& clones) {
+void read_input_preferences(InputDevice& protagonist, std::array<ClonePreferences, kMaxClones>& clones,
+                            bool* infiniteAmmoOut = nullptr) {
     std::ifstream file(coop_input::PreferencesPath());
     std::string version;
     int main = -1;
@@ -498,14 +499,23 @@ void read_input_preferences(InputDevice& protagonist, std::array<ClonePreference
         clones[slot] = {device, devices[slot] == -1};
         used[id] = device != InputDevice::None;
     }
+    std::string extra;
+    while (file >> extra) {
+        if (infiniteAmmoOut) {
+            if (extra == "ammo=persistent") *infiniteAmmoOut = false;
+            else if (extra == "ammo=infinite") *infiniteAmmoOut = true;
+        }
+    }
 }
 
-bool save_input_preferences(InputDevice protagonist, const std::array<ClonePreferences, kMaxClones>& clones) {
+bool save_input_preferences(InputDevice protagonist, const std::array<ClonePreferences, kMaxClones>& clones,
+                            bool infiniteAmmo = true) {
     auto encode = [](InputDevice device, bool automatic) {
         return std::to_string(input_preference_value(device, automatic)) + "\n";
     };
     std::string contents = "coop-input-v1\n" + encode(protagonist, protagonist == InputDevice::None);
     for (const auto& clone : clones) contents += encode(clone.device, clone.autoAssignDevice);
+    contents += infiniteAmmo ? "ammo=infinite\n" : "ammo=persistent\n";
     return coop_input::SavePreferences(coop_input::PreferencesPath(), contents);
 }
 
@@ -676,6 +686,7 @@ constexpr auto kPublishCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA");
 constexpr auto kPublishCoopVehicle = shvi::sdk::EngineHash("VI_COOP_VEHICLE_CONTROL");
 constexpr auto kPublishCoopPed = shvi::sdk::EngineHash("VI_COOP_PED_CONTROL");
 constexpr auto kPublishCoopInteractFocus = shvi::sdk::EngineHash("VI_COOP_INTERACT_FOCUS");
+constexpr auto kQueryP1HudHidden = shvi::sdk::EngineHash("VI_COOP_P1_HUD_HIDDEN");
 
 // Shared camera for the story player and the clone.
 struct CoopCamera {
@@ -1809,19 +1820,26 @@ int guest_clip_size(const CloneSlot& c,std::uint32_t id,bool hasMaxClip) {
     return cap>0 && cap<=500 ? cap : 30;
 }
 
-bool reload_guest(CloneSlot& c,std::uint32_t id,std::uint64_t now,bool hasMaxClip,bool hasReload) {
+bool reload_guest(CloneSlot& c,std::uint32_t id,std::uint64_t now,bool hasMaxClip,bool hasReload,
+                  bool infiniteAmmo = true) {
     if (!id || c.clipWeapon!=id || now<c.reloadUntilMs) return false;
     const int loaded=guest_clip_size(c,id,hasMaxClip);
     if (c.clipAmmoLeft>=loaded) return false;
+    int nextClip = loaded;
+    if (!infiniteAmmo) {
+        const int rem = guest.remaining(id);
+        if (rem == 0) return false;
+        if (rem > 0) nextClip = std::min(loaded, rem);
+    }
     if (hasReload) A::MAKE_PED_RELOAD(c.actor);
     c.reloadUntilMs=now+1350;
-    c.clipAmmoLeft=loaded; // Infinite reserve: always reload a full magazine.
+    c.clipAmmoLeft=nextClip;
     return true;
 }
 
 void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std::uint64_t now,
                        bool hasWpnGroup, bool hasMaxClip, bool hasReload, bool hasWpnEnt,
-                       bool hasShootIgnore, bool hasShootBullet) {
+                       bool hasShootIgnore, bool hasShootBullet, bool infiniteAmmo = true) {
     if ((!hasShootIgnore && !hasShootBullet) || weaponHash == 0 || now < c.reloadUntilMs) return;
 
     std::uint64_t intervalMs = 250;
@@ -1840,10 +1858,20 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
 
     if (weaponHash != c.clipWeapon) {
         c.clipWeapon = weaponHash;
-        c.clipAmmoLeft = guest_clip_size(c,weaponHash,hasMaxClip);
+        const int cap = guest_clip_size(c, weaponHash, hasMaxClip);
+        if (infiniteAmmo) {
+            c.clipAmmoLeft = cap;
+        } else {
+            const int rem = guest.remaining(weaponHash);
+            c.clipAmmoLeft = rem < 0 ? cap : std::min(cap, rem);
+        }
     }
     if (c.clipAmmoLeft <= 0) {
-        reload_guest(c,weaponHash,now,hasMaxClip,hasReload);
+        reload_guest(c, weaponHash, now, hasMaxClip, hasReload, infiniteAmmo);
+        return;
+    }
+    if (!infiniteAmmo && !guest.spend(weaponHash)) {
+        c.clipAmmoLeft = 0;
         return;
     }
     --c.clipAmmoLeft;
@@ -2353,6 +2381,7 @@ void run(void*) {
     const bool hasDirectVehCtrl = api->native_exists(kPublishCoopVehicle);
     const bool hasDirectPedCtrl = api->native_exists(kPublishCoopPed);
     const bool hasInteractFocus = api->native_exists(kPublishCoopInteractFocus);
+    const bool hasP1HudHidden = api->native_exists(kQueryP1HudHidden);
     const bool hasSkipRadio = has("SKIP_RADIO_FORWARD");
     const bool hasVehRadio = has("DOES_PLAYER_VEH_HAVE_RADIO");
     // _UI_PROMPT_REGISTER_BEGIN (0x44FBAD0) dereferences TLS script thread (+0x1478) at 0x0D3B915,
@@ -2487,6 +2516,7 @@ void run(void*) {
     std::uint64_t lastAiLockMs = 0;
     std::uint64_t lastTickMs = now_ms();
     unsigned meterMode=0;
+    bool infiniteAmmo=true;
     std::uint32_t statsTexture=0;
     const bool hasStatsTexture=SHVI_API_HAS(api,texture_load) && api->texture_load &&
         SHVI_API_HAS(api,draw_image) && api->draw_image &&
@@ -2653,7 +2683,7 @@ void run(void*) {
         if (hostRouting) {
             if (!inputPreferencesLoaded || !inputBridge.initialized) {
                 inputBridge.initialized = true;
-                read_input_preferences(protagonistDevice, slotPreferences);
+                read_input_preferences(protagonistDevice, slotPreferences, &infiniteAmmo);
                 inputPreferencesLoaded = true;
                 api->log(coop_input::NativeMode() ? "DUO input protocol 1 ready (SDL)" : "story_probe: shared LARP input ready");
             }
@@ -2871,6 +2901,7 @@ void run(void*) {
                 view.cameraAvailable = coopCam.supported && (view.hasClones || dynamicCameraSelected);
                 view.cameraSelected = dynamicCameraSelected;
                 view.meterMode = meterMode;
+                view.infiniteAmmo = infiniteAmmo;
                 view.borrowingEnabled = borrowingEnabled;
                 view.aimAvailable = hasAimedEntity;
                 view.clonePickupsEnabled = clonePickupsEnabled;
@@ -2985,7 +3016,7 @@ void run(void*) {
                         const auto device = automatic ? InputDevice::None : static_cast<InputDevice>(command->device);
                         if (!can_assign(command->slot, device)) break;
                         slotPreferences[command->slot] = {device, automatic};
-                        if (hostRouting && !save_input_preferences(protagonistDevice, slotPreferences)) {
+                        if (hostRouting && !save_input_preferences(protagonistDevice, slotPreferences, infiniteAmmo)) {
                             set_status("The device assignment could not be saved");
                         }
                         const auto actor = find_active_clone(clones, command->slot);
@@ -3004,7 +3035,7 @@ void run(void*) {
                         if (!hostRouting || (device != InputDevice::None &&
                             (reserved_for_clone(device) || !is_device_available(device, padConnected, winmmPads)))) break;
                         protagonistDevice = device;
-                        if (!save_input_preferences(protagonistDevice, slotPreferences)) {
+                        if (!save_input_preferences(protagonistDevice, slotPreferences, infiniteAmmo)) {
                             set_status("The device assignment could not be saved");
                         }
                         if (g_demoTarget) set_demo_target(0);
@@ -3021,6 +3052,11 @@ void run(void*) {
                         break;
                     case coop_menu::Operation::CycleMeters:
                         meterMode=(meterMode+1)%3;
+                        break;
+                    case coop_menu::Operation::ToggleAmmo:
+                        infiniteAmmo = !infiniteAmmo;
+                        if (hostRouting) save_input_preferences(protagonistDevice, slotPreferences, infiniteAmmo);
+                        set_status(infiniteAmmo ? "Municion P2: Infinita" : "Municion P2: Persistente");
                         break;
                     case coop_menu::Operation::Camera:
                         g_reqToggleCam.store(true);
@@ -3736,7 +3772,7 @@ void run(void*) {
             if (in.reloadPressed && !inVeh && !menuBlocksGameplay && !in.vehicleMenu &&
                 !in.jumpPressed && !in.carModifier && !c.wheel.open && !valid(c.heldBoot) &&
                 !valid(c.targetVeh) && !c.jump.started) {
-                reload_guest(c,clone_effective_weapon(c,hasGetCurWpn,hasHeldWpn),tNow,hasMaxClip,hasReload);
+                reload_guest(c,clone_effective_weapon(c,hasGetCurWpn,hasHeldWpn),tNow,hasMaxClip,hasReload,infiniteAmmo);
             }
             auto publishDirectPed = [&](bool driveMotion, bool jumpPulse, float heading, float blend) -> std::int32_t {
                 if (!hasDirectPedCtrl || inVeh || !finite(cpos) || menuBlocksGameplay ||
@@ -4015,7 +4051,7 @@ void run(void*) {
                                     c.lastAimTaskMs = tNow;
                                 }
                                 if (in.fire) {
-                                    fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet);
+                                    fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet, infiniteAmmo);
                                 }
                             }
                         } else if (c.wasAiming) {
@@ -4095,7 +4131,7 @@ void run(void*) {
                 }
 
                 if (in.fire) {
-                    fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet);
+                    fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet, infiniteAmmo);
                 }
                 if (!c.crouched) {
                     publishDirectPed(false, false, c.walkHeading, 0.0f);
@@ -4111,7 +4147,7 @@ void run(void*) {
                 }
             }
 
-            if (hasInfClip) A::SET_PED_INFINITE_AMMO_CLIP(c.actor, true);
+            if (hasInfClip) A::SET_PED_INFINITE_AMMO_CLIP(c.actor, infiniteAmmo);
             const auto motion=guest_motion(in,c.crouched,camFx,camFy,camRx,camRy);
             if (motion || c.wasMoving) {
                 // Do not interrupt traversal, falling or a native recovery animation.

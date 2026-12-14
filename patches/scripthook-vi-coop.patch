@@ -466,10 +466,10 @@ index 0000000..f30585d
 +inline constexpr int kCoopViewApplied = 1;
 diff --git a/src/games/gta6/coop_ped_bridge.inl b/src/games/gta6/coop_ped_bridge.inl
 new file mode 100644
-index 0000000..282d78a
+index 0000000..c0c8a6d
 --- /dev/null
 +++ b/src/games/gta6/coop_ped_bridge.inl
-@@ -0,0 +1,683 @@
+@@ -0,0 +1,692 @@
 +// Direct 1:1 co-op on-foot ped control bridge for GTA VI (Scarlett 1794606036).
 +// Included inside anonymous namespace in gta6_profile.cpp after coop_vehicle_bridge.inl.
 +// Shares IsPlayerPed / IsPlayerPedAlt / GetPlayerInfo detours with coop_vehicle via coop_spoof.
@@ -489,6 +489,7 @@ index 0000000..282d78a
 +constexpr std::uintptr_t kPlayerPedIdWrapRva    = 0x4504480;
 +constexpr std::uintptr_t kGetPlayerPedWrapRva   = 0x45013E0;
 +constexpr std::uintptr_t kEntityMakeRefRva      = 0x02A6520;
++constexpr std::uintptr_t kHudSingletonPtrRva    = 0x74FC260;
 +
 +constexpr std::uint64_t kMaxStaleMs = 350ull;
 +constexpr std::size_t kControlSize = 0x38C0;
@@ -960,6 +961,13 @@ index 0000000..282d78a
 +    return kCoopInteractApplied;
 +}
 +
++std::int32_t QueryP1HudHidden() {
++    if (!imageBase) return 0;
++    void* hud = SehReadGlobalPtr(imageBase + kHudSingletonPtrRva);
++    if (!hud) return 0;
++    return SehReadByte(reinterpret_cast<std::uintptr_t>(hud) + 0x460) != 0 ? 1 : 0;
++}
++
 +std::int32_t Publish(const CoopPedControl* input) {
 +    if (!hooksInstalled || !input || !input->enabled || (!input->pedLo && !input->pedHi)) {
 +        ClearActive();
@@ -1114,6 +1122,7 @@ index 0000000..282d78a
 +    EnsureP2ControlReady();
 +    hooksInstalled = true;
 +    table.Bind<std::int32_t(const CoopPedControl*)>(EngineHash("VI_COOP_PED_CONTROL"), &Publish);
++    table.Bind<std::int32_t()>(EngineHash("VI_COOP_P1_HUD_HIDDEN"), &QueryP1HudHidden);
 +    SHVI_LOG("coop ped: direct 1:1 on-foot ped control hooks installed");
 +
 +    // Scoped interaction focus hooks for native vehicle menu & trunk storage on P2.

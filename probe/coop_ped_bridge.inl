@@ -14,6 +14,9 @@ constexpr std::uintptr_t kGetJumpCompRva        = 0x05295A0;
 constexpr std::uintptr_t kGetJumpVariantRva     = 0x52DD5F0;
 constexpr std::uintptr_t kRequestJumpRva        = 0x40D8EE0;
 constexpr std::uintptr_t kCheckJumpOrClimbRva   = 0x0BC11E0;
+constexpr std::uintptr_t kPlayerPedIdWrapRva    = 0x4504480;
+constexpr std::uintptr_t kGetPlayerPedWrapRva   = 0x45013E0;
+constexpr std::uintptr_t kEntityMakeRefRva      = 0x02A6520;
 
 constexpr std::uint64_t kMaxStaleMs = 350ull;
 constexpr std::size_t kControlSize = 0x38C0;
@@ -77,12 +80,17 @@ using GetJumpCompFn        = std::uint8_t* (*)(std::uint32_t entityId);
 using GetJumpVariantFn     = std::uint8_t (*)(std::uint32_t entityId, int a2);
 using RequestJumpFn        = std::uint8_t (*)(void* jumpCompPlus10, NativeJumpArgs* args, std::uint32_t* flags);
 using CheckJumpOrClimbFn   = std::uint8_t (*)(void* ped, std::uint8_t variantBool);
+using NativeWrapFn         = void (*)(void* nativeCtx);
+using EntityMakeRefInnerFn = void (*)(void* obj, std::uint64_t* outRef, std::uint32_t kind);
 
 inline std::uintptr_t imageBase = 0;
 inline EntityResolveFn entityResolveFn = nullptr;
 inline IsLocalPlayerFn originalIsLocalPlayer = nullptr;
 inline ProcessTasksFn originalProcessTasks = nullptr;
 inline PedInputUpdateFn originalPedInputUpdate = nullptr;
+inline NativeWrapFn originalPlayerPedIdWrap = nullptr;
+inline NativeWrapFn originalGetPlayerPedWrap = nullptr;
+inline EntityMakeRefInnerFn entityMakeRefInner = nullptr;
 inline GetPedMotionDataFn getPedMotionData = nullptr;
 inline GetJumpCompFn getJumpComp = nullptr;
 inline GetJumpVariantFn getJumpVariant = nullptr;
@@ -95,9 +103,14 @@ inline std::uint32_t activePedId = 0;
 inline CoopPedControl activeCtrl{};
 inline std::uint64_t lastPublishMs = 0;
 inline std::atomic<void*> activePedFast{nullptr};
+inline void* focusPedPtr = nullptr;
+inline std::uint64_t lastFocusMs = 0;
+inline std::atomic<void*> focusPedFast{nullptr};
 inline std::atomic<bool> observedProcessTasks{false};
 inline std::atomic<bool> observedJumpDispatch{false};
+inline std::atomic<bool> observedFocusRedirect{false};
 inline bool hooksInstalled = false;
+inline bool focusHooksInstalled = false;
 
 inline alignas(16) std::uint8_t g_p2ControlBuf[kControlSize]{};
 inline VirtualActionEntry g_p2Entries[kNumVirtualActions]{};
@@ -180,6 +193,18 @@ inline void ResetVirtualActions() {
     for (std::size_t i = 1; i < kNumVirtualActions; ++i) {
         std::memset(g_p2History[i].bytes, 0, kHistoryEntrySize);
     }
+}
+
+inline void ClearFocusLocked() {
+    focusPedPtr = nullptr;
+    lastFocusMs = 0;
+    focusPedFast.store(nullptr, std::memory_order_release);
+}
+
+inline void ClearFocus() {
+    AcquireSRWLockExclusive(&stateLock);
+    ClearFocusLocked();
+    ReleaseSRWLockExclusive(&stateLock);
 }
 
 inline void ClearActiveLocked() {
@@ -347,6 +372,122 @@ std::uint8_t ProcessTasksDetour(void* pedIntel, std::uint8_t flag) {
     return originalProcessTasks(pedIntel, flag);
 }
 
+inline bool SehMakeRef(void* ped, std::uint64_t* outRef) {
+    __try {
+        if (!ped || !outRef || !entityMakeRefInner) return false;
+        outRef[0] = 0;
+        outRef[1] = 0;
+        entityMakeRefInner(ped, outRef, 2u);
+        return outRef[0] != 0 || outRef[1] != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline void* ResolveActiveFocusPed() {
+    if (coop_spoof::t_inPluginTick || !focusHooksInstalled) return nullptr;
+    void* fast = focusPedFast.load(std::memory_order_acquire);
+    if (!fast) return nullptr;
+    void* ped = nullptr;
+    bool stale = false;
+    AcquireSRWLockShared(&stateLock);
+    if (focusPedPtr) {
+        const std::uint64_t nowMs = GetTickCount64();
+        if (nowMs >= lastFocusMs && (nowMs - lastFocusMs) > kMaxStaleMs) {
+            stale = true;
+        } else {
+            ped = focusPedPtr;
+        }
+    }
+    ReleaseSRWLockShared(&stateLock);
+    if (stale) {
+        AcquireSRWLockExclusive(&stateLock);
+        if (focusPedPtr) {
+            const std::uint64_t nowMs = GetTickCount64();
+            if (nowMs >= lastFocusMs && (nowMs - lastFocusMs) > kMaxStaleMs) {
+                ClearFocusLocked();
+            }
+        }
+        ReleaseSRWLockExclusive(&stateLock);
+        return nullptr;
+    }
+    return ped;
+}
+
+inline bool SehReadNativeCtx(const void* ctx, bool checkArg0, std::uint64_t** outRetPtr) {
+    __try {
+        if (!ctx || !outRetPtr) return false;
+        const auto* base = static_cast<const std::byte*>(ctx);
+        const std::int32_t argc = *reinterpret_cast<const std::int32_t*>(base + 0x10);
+        if (argc < 0) return false; // id-query probe, never touch
+        if (checkArg0) {
+            const auto* args = *reinterpret_cast<const std::uint8_t* const*>(base + 0x00);
+            if (!args) return false;
+            const std::uint8_t idx = *args;
+            if (idx != 0u && idx != 0xFFu) return false;
+        }
+        auto* ret = *reinterpret_cast<std::uint64_t* const*>(base + 0x08);
+        if (!ret) return false;
+        *outRetPtr = ret;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void PlayerPedIdWrapDetour(void* nativeCtx) {
+    originalPlayerPedIdWrap(nativeCtx);
+    void* ped = ResolveActiveFocusPed();
+    if (!ped) return;
+    std::uint64_t* retOut = nullptr;
+    if (SehReadNativeCtx(nativeCtx, false, &retOut) && SehMakeRef(ped, retOut)) {
+        if (!observedFocusRedirect.exchange(true, std::memory_order_relaxed)) {
+            SHVI_LOG("coop ped: scoped script interact focus active (ped=%p)", ped);
+        }
+    }
+}
+
+void GetPlayerPedWrapDetour(void* nativeCtx) {
+    originalGetPlayerPedWrap(nativeCtx);
+    void* ped = ResolveActiveFocusPed();
+    if (!ped) return;
+    std::uint64_t* retOut = nullptr;
+    if (SehReadNativeCtx(nativeCtx, true, &retOut) && SehMakeRef(ped, retOut)) {
+        if (!observedFocusRedirect.exchange(true, std::memory_order_relaxed)) {
+            SHVI_LOG("coop ped: scoped script interact focus active (ped=%p)", ped);
+        }
+    }
+}
+
+std::int32_t PublishInteractFocus(const CoopInteractFocus* input) {
+    if (!focusHooksInstalled || !input || !input->enabled || (!input->pedLo && !input->pedHi)) {
+        ClearFocus();
+        return kCoopInteractUnbound;
+    }
+    if (!entityResolveFn || !imageBase) {
+        ClearFocus();
+        return kCoopInteractUnbound;
+    }
+    const std::uint64_t ref[2]{input->pedLo, input->pedHi};
+    void* ped = SehResolveEntity(entityResolveFn, ref);
+    if (!ped) {
+        ClearFocus();
+        return kCoopInteractUnbound;
+    }
+    void* realLocalPlayer = SehReadGlobalPtr(imageBase + kLocalPlayerPtrRva);
+    void* realPlayerPed = SehReadGlobalPtr(imageBase + kPlayerPedGlobalRva);
+    if (ped == realLocalPlayer || ped == realPlayerPed) {
+        ClearFocus();
+        return kCoopInteractUnbound;
+    }
+    AcquireSRWLockExclusive(&stateLock);
+    focusPedPtr = ped;
+    lastFocusMs = GetTickCount64();
+    focusPedFast.store(ped, std::memory_order_release);
+    ReleaseSRWLockExclusive(&stateLock);
+    return kCoopInteractApplied;
+}
+
 std::int32_t Publish(const CoopPedControl* input) {
     if (!hooksInstalled || !input || !input->enabled || (!input->pedLo && !input->pedHi)) {
         ClearActive();
@@ -502,13 +643,38 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
     hooksInstalled = true;
     table.Bind<std::int32_t(const CoopPedControl*)>(EngineHash("VI_COOP_PED_CONTROL"), &Publish);
     SHVI_LOG("coop ped: direct 1:1 on-foot ped control hooks installed");
+
+    // Scoped interaction focus hooks for native vehicle menu & trunk storage on P2.
+    constexpr std::uint8_t nativeWrapPrefix[]{0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+                                              0x30, 0x83, 0x79, 0x10, 0x00, 0x48};
+    if (matches(kPlayerPedIdWrapRva, nativeWrapPrefix) &&
+        matches(kGetPlayerPedWrapRva, nativeWrapPrefix)) {
+        entityMakeRefInner = reinterpret_cast<EntityMakeRefInnerFn>(base + kEntityMakeRefRva);
+        auto fStatus = createHook(kPlayerPedIdWrapRva, &PlayerPedIdWrapDetour, originalPlayerPedIdWrap);
+        if (fStatus == MH_OK) fStatus = createHook(kGetPlayerPedWrapRva, &GetPlayerPedWrapDetour, originalGetPlayerPedWrap);
+        if (fStatus == MH_OK) fStatus = MH_QueueEnableHook(reinterpret_cast<void*>(base + kPlayerPedIdWrapRva));
+        if (fStatus == MH_OK) fStatus = MH_QueueEnableHook(reinterpret_cast<void*>(base + kGetPlayerPedWrapRva));
+        if (fStatus == MH_OK) fStatus = MH_ApplyQueued();
+        if (fStatus == MH_OK) {
+            focusHooksInstalled = true;
+            table.Bind<std::int32_t(const CoopInteractFocus*)>(EngineHash("VI_COOP_INTERACT_FOCUS"), &PublishInteractFocus);
+            SHVI_LOG("coop ped: scoped script interact focus hooks installed");
+        } else {
+            MH_QueueDisableHook(reinterpret_cast<void*>(base + kPlayerPedIdWrapRva));
+            MH_QueueDisableHook(reinterpret_cast<void*>(base + kGetPlayerPedWrapRva));
+            MH_ApplyQueued();
+        }
+    }
 }
 
 void Disable() {
     hooksInstalled = false;
+    focusHooksInstalled = false;
     ClearActive();
+    ClearFocus();
     if (!imageBase) return;
-    for (const auto rva : {kIsLocalPlayerRva, kProcessTasksRva, kPedInputUpdateRva}) {
+    for (const auto rva : {kIsLocalPlayerRva, kProcessTasksRva, kPedInputUpdateRva,
+                           kPlayerPedIdWrapRva, kGetPlayerPedWrapRva}) {
         MH_QueueDisableHook(reinterpret_cast<void*>(imageBase + rva));
     }
     MH_ApplyQueued();

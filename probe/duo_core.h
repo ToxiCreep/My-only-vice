@@ -31,7 +31,7 @@ struct CarControls {
     unsigned pressed(bool modifier,unsigned buttons,bool driver) {
         const auto edges=buttons & ~previous;
         previous=buttons; // Pressing Down over a held button must not trigger a command.
-        return modifier ? (edges & (driver ? 15u : 8u)) : 0u;
+        return modifier ? (edges & (driver ? 31u : 24u)) : 0u;
     }
 };
 struct Steering {

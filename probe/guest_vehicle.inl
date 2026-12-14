@@ -49,6 +49,11 @@ if (!inVeh || !valid(controlCar)) {
                 break;
             }
         }
+        if ((pressed&16u) && hasSkipRadio) {
+            if (!hasVehRadio || A::DOES_PLAYER_VEH_HAVE_RADIO()) {
+                A::SKIP_RADIO_FORWARD();
+            }
+        }
     }
     if (driving && controls.engineOff && (in.throttle>.15f || in.brake>.15f) && canSwitchEngine) {
         controls.engineOff=false;

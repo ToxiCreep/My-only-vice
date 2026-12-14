@@ -3,6 +3,7 @@
 namespace coop_spoof {
 inline thread_local const void* t_spoofPedPtr = nullptr;
 inline thread_local void* t_spoofControlPtr = nullptr;
+inline thread_local bool t_inPluginTick = false;
 } // namespace coop_spoof
 
 namespace coop_vehicle {

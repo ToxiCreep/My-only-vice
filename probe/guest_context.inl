@@ -36,7 +36,7 @@ if (!available || (keyboardGuest && in.vehTogglePressed)) {
         c.promptCar=find_nearest_vehicle(cpos,kPassengerEntryRadius);
         c.activityPoint.reset();
         c.scenarioNear=false;
-        if (canScanScenario && !c.crouched) {
+        if (canScanScenario && !c.crouched && !c.jump.started && (!checkAir || !A::IS_ENTITY_IN_AIR(c.actor))) {
             // Script arrays store capacity in the first cell. Only the count is used.
             std::array<std::uint64_t,33> points{4};
             const int count=A::GET_SCENARIO_POINTS_IN_AREA(cpos,reach,shvi_p2u(points.data()));
@@ -64,8 +64,8 @@ if (!available || (keyboardGuest && in.vehTogglePressed)) {
     if (rear) {
         const bool open=A::IS_VEHICLE_DOOR_FULLY_OPEN(nearby,5) ||
             (tNow<c.openingBootUntil && sameOccupant(nearby,c.openingBoot));
-        const bool storage=open && hasSetCtrlVal && !playerInVeh && finite(ppos) &&
-            boot_point(nearby,ppos,true).has_value();
+        const bool storage=open && hasSetCtrlVal &&
+            (hasInteractFocus || (!playerInVeh && finite(ppos) && boot_point(nearby,ppos,true).has_value()));
         c.hint=!open ? Hint::Open : storage ? Hint::Storage : Hint::Close;
         if (enter) in.vehTogglePressed=false;
         if (!valid(c.heldBoot) && action && (enter || keyboardGuest) && storage && tNow>=c.trunkAt) {
@@ -83,6 +83,11 @@ if (!available || (keyboardGuest && in.vehTogglePressed)) {
             if (held && storage && tNow-c.holdAt>=340) {
                 c.storageHeld=true;
                 c.interactionHeld=keyboardGuest;
+                if (hasInteractFocus) {
+                    const CoopInteractFocus focus{c.actor.lo, c.actor.hi, 1u, {}};
+                    shvi::invoke<std::int32_t>(kPublishCoopInteractFocus, &focus);
+                    c.interactFocusActive = true;
+                }
                 A::SET_CONTROL_VALUE_NEXT_FRAME(0,joaat("INPUT_OPEN_VEHICLE_TRUNK_MENU"),1.f);
                 if (coop_input::NativeMode()) inputBridge.ShareVehicle(0x2100u | in.storageKeys);
                 continue;

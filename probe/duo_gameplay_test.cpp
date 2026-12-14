@@ -339,6 +339,7 @@ int main() {
         CloneSlot c{}; c.actor={2,0};
         coop_input::Bridge inputBridge;
         bool canScanScenario=true,canScenario=true,canLocateActivity=false,canTakeVehicle=false;
+        bool hasInteractFocus=false,checkAir=false;
         VehicleApproach playerApproach{};
         auto context=[&](duo::Time tNow,bool down,bool edge,bool kb=false) {
             const auto device=kb ? InputDevice::Keyboard : InputDevice::Pad1;
@@ -397,6 +398,7 @@ int main() {
     {
         CloneSlot c{}; c.actor={2,0};
         const bool canSwitchEngine=true,canSwitchLights=true,canRollWindow=true,hasMaxPass=true,hasGetSeat=true;
+        const bool hasSkipRadio=false,hasVehRadio=false;
         const Ref controlCar{1,0};
         const duo::Time tNow=51000;
         auto controls=[&](unsigned keys,bool driving,bool menu=false,float throttle=0) {
@@ -434,6 +436,8 @@ int main() {
     CHECK(!down.pressed(true,4,true));
     CHECK(!down.pressed(false,0,false) && down.pressed(true,15,false)==8);
     CHECK(!down.pressed(false,0,false) && down.pressed(true,15,true)==15);
+    CHECK(!down.pressed(false,0,false) && down.pressed(true,16,false)==16);
+    CHECK(!down.pressed(false,0,true) && down.pressed(true,16,true)==16);
     for (float aspect:{16.f/9,1968.f/1104,21.f/9}) {
         duo::HudGeometry ui(aspect);
         CHECK(std::abs(ui.row(1)-ui.row(0)-40*ui.unitY)<1e-6f);

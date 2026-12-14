@@ -324,6 +324,9 @@ struct CloneSlot {
     bool cheatPowerBoosted = false;
     bool directVehControlActive = false;
     bool directPedControlActive = false;
+    bool interactFocusActive = false;
+    std::int32_t nativePromptMain = 0;
+    std::int32_t nativePromptSub = 0;
     float freeAimYaw = 0.0f;
     float freeAimPitch = 0.0f;
     std::uint64_t freeAimAt = 0;
@@ -356,6 +359,7 @@ struct CloneSlot {
     std::uint64_t promptScanAt = 0;
     enum class Hint { None, Board, Take, Open, Close, Storage, Partner, Use, Leave, Unavailable };
     Hint hint=Hint::None;
+    Hint nativePromptHint=Hint::None;
     Ref heldBoot{};
     std::uint64_t holdAt=0, scenarioAt=0, rejectedUntil=0;
     bool storageHeld=false, usingScenario=false, scenarioNear=false, vehicleMenu=false;
@@ -671,6 +675,7 @@ bool build_cam_basis_3d(Vec3 camPos, Vec3 lookTarget, Vec3& outFwd, Vec3& outRig
 constexpr auto kPublishCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA");
 constexpr auto kPublishCoopVehicle = shvi::sdk::EngineHash("VI_COOP_VEHICLE_CONTROL");
 constexpr auto kPublishCoopPed = shvi::sdk::EngineHash("VI_COOP_PED_CONTROL");
+constexpr auto kPublishCoopInteractFocus = shvi::sdk::EngineHash("VI_COOP_INTERACT_FOCUS");
 
 // Shared camera for the story player and the clone.
 struct CoopCamera {
@@ -1174,7 +1179,7 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
         in.vehicleMenu = key_down(0x25);
         in.carModifier=key_down(0x28);
         in.carButtons=(key_down('1')?1u:0u)|(key_down('2')?2u:0u)|
-                      (key_down('3')?4u:0u)|(key_down('4')?8u:0u);
+                      (key_down('3')?4u:0u)|(key_down('4')?8u:0u)|(key_down('5')?16u:0u);
         in.storageKeys=(key_down(0x26)?0x200u:0u) | (key_down(0x28)?0x400u:0u) |
                        (key_down(0x0D)?0x800u:0u) | (key_down(0x08)?0x1000u:0u) |
                        (key_down(0x22)?0x4000u:0u);
@@ -1210,7 +1215,8 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
             in.vehicleMenu = (gp.wButtons & kXInputDpadLeft) != 0;
             in.carModifier=(gp.wButtons & kXInputDpadDown)!=0;
             in.carButtons=(gp.wButtons & kXInputA ? 1u:0u)|(gp.wButtons & kXInputX ? 2u:0u)|
-                          (gp.wButtons & kXInputY ? 4u:0u)|(gp.wButtons & kXInputB ? 8u:0u);
+                          (gp.wButtons & kXInputY ? 4u:0u)|(gp.wButtons & kXInputB ? 8u:0u)|
+                          (gp.wButtons & kXInputRightShoulder ? 16u:0u);
             in.storageKeys=(gp.wButtons & kXInputDpadUp ? 0x200u:0u) |
                            (gp.wButtons & kXInputDpadDown ? 0x400u:0u) |
                            (gp.wButtons & kXInputA ? 0x800u:0u) |
@@ -1248,7 +1254,7 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
             wpnDown       = (b & (1u << 4)) != 0;
             crouchDown   = (b & (1u << 2)) != 0;
             in.carModifier=ji.dwPOV>13500 && ji.dwPOV<22500;
-            in.carButtons=(b&2 ? 1u:0u)|(b&1 ? 2u:0u)|(b&8 ? 4u:0u)|(b&4 ? 8u:0u);
+            in.carButtons=(b&2 ? 1u:0u)|(b&1 ? 2u:0u)|(b&8 ? 4u:0u)|(b&4 ? 8u:0u)|((b&(1u<<5)) ? 16u:0u);
             in.vehicleMenu = ji.dwPOV >= 22500 && ji.dwPOV <= 31500;
             in.interactHeld = ji.dwPOV >= 4500 && ji.dwPOV <= 13500;
         }
@@ -1941,6 +1947,25 @@ void release_direct_ped_control(CloneSlot& c, bool hasDirectPedCtrl) {
     c.directPedControlActive = false;
 }
 
+void release_interact_focus(CloneSlot& c, bool hasInteractFocus) {
+    if (!c.interactFocusActive) return;
+    if (hasInteractFocus) {
+        const CoopInteractFocus off{};
+        shvi::invoke<std::int32_t>(kPublishCoopInteractFocus, &off);
+    }
+    c.interactFocusActive = false;
+}
+
+void clear_guest_prompts(CloneSlot& c, bool hasNativePrompts) {
+    if (hasNativePrompts) {
+        if (c.nativePromptMain != 0) A::_UI_PROMPT_DELETE(c.nativePromptMain);
+        if (c.nativePromptSub != 0) A::_UI_PROMPT_DELETE(c.nativePromptSub);
+    }
+    c.nativePromptMain = 0;
+    c.nativePromptSub = 0;
+    c.nativePromptHint = CloneSlot::Hint::None;
+}
+
 bool seat_occupied(Ref vehicle, int seat, Ref except = {}) {
     const Ref occupant = A::GET_PED_IN_VEHICLE_SEAT(vehicle, seat);
     return valid(occupant) && !sameOccupant(occupant, except) && A::DOES_ENTITY_EXIST(occupant);
@@ -2327,6 +2352,14 @@ void run(void*) {
     coopCam.supported = hasCamCoord && hasGameplayView && api->native_exists(kPublishCoopView);
     const bool hasDirectVehCtrl = api->native_exists(kPublishCoopVehicle);
     const bool hasDirectPedCtrl = api->native_exists(kPublishCoopPed);
+    const bool hasInteractFocus = api->native_exists(kPublishCoopInteractFocus);
+    const bool hasSkipRadio = has("SKIP_RADIO_FORWARD");
+    const bool hasVehRadio = has("DOES_PLAYER_VEH_HAVE_RADIO");
+    // _UI_PROMPT_REGISTER_BEGIN (0x44FBAD0) dereferences TLS script thread (+0x1478) at 0x0D3B915,
+    // which is null in ScriptHookVI plugin ticks (plugin thread context: none). Keep projected 3D prompt fault-free.
+    const bool hasNativePrompts = false;
+    const bool hasPromptStdMode = false;
+    const bool hasPromptHoldMode = false;
 
     const auto clear_npc_behavior = [&](Ref ped) {
         if (hasAmbientAnims) A::SET_PED_CAN_PLAY_AMBIENT_ANIMS(ped, false);
@@ -2581,6 +2614,8 @@ void run(void*) {
                 for (auto& c : clones) {
                     release_direct_veh_control(c, hasDirectVehCtrl);
                     release_direct_ped_control(c, hasDirectPedCtrl);
+                    release_interact_focus(c, hasInteractFocus);
+                    clear_guest_prompts(c, hasNativePrompts);
                 }
                 clones.clear();
             }
@@ -2714,6 +2749,8 @@ void run(void*) {
             ride = {}; boarding = {}; inputBridge.ShareVehicle(0);
             release_direct_veh_control(*it, hasDirectVehCtrl);
             release_direct_ped_control(*it, hasDirectPedCtrl);
+            release_interact_focus(*it, hasInteractFocus);
+            clear_guest_prompts(*it, hasNativePrompts);
             it = clones.erase(it);
             if (fallback) request_create(0);
             else if (hidden) {
@@ -2736,6 +2773,8 @@ void run(void*) {
             if (!release_actor(*selected)) return false;
             release_direct_veh_control(*selected, hasDirectVehCtrl);
             release_direct_ped_control(*selected, hasDirectPedCtrl);
+            release_interact_focus(*selected, hasInteractFocus);
+            clear_guest_prompts(*selected, hasNativePrompts);
             clones.erase(selected);
             if (g_demoTarget == slotId + 1) set_demo_target(0);
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
@@ -3301,7 +3340,10 @@ void run(void*) {
 
         if (coop_input::NativeMode()) {
             unsigned shared = 0;
-            if (allInSameVeh && !menuBlocksGameplay && !g_demoTarget && !clones.front().isDowned) {
+            const bool guestInVehForShare = !clones.empty() && !cloneInVehList.empty() && cloneInVehList.front();
+            const bool shareAllowed = (allInSameVeh || (hasInteractFocus && guestInVehForShare)) &&
+                !menuBlocksGameplay && !g_demoTarget && !clones.empty() && !clones.front().isDowned;
+            if (shareAllowed) {
                 const auto guest = clones.front().device;
                 const auto slot = std::find(kControllerSlots.begin(),kControllerSlots.end(),guest);
                 if (slot != kControllerSlots.end()) shared = 1u + static_cast<unsigned>(slot - kControllerSlots.begin());
@@ -3636,18 +3678,27 @@ void run(void*) {
                 sameOccupant(A::GET_PED_IN_VEHICLE_SEAT(controlCar,kDriverSeat),c.actor);
             if (!driving || menuBlocksGameplay) c.steering={};
             #include "guest_vehicle.inl"
+            const bool guestVehMenuActive = inVeh && in.vehicleMenu && !menuBlocksGameplay &&
+                (allInSameVeh || hasInteractFocus);
             if (inVeh) {
                 c.crouched = false;
                 c.interactionHeld = in.interactHeld;
                 // A confirms in the vehicle menu. Never queue a jump for the exit frame.
                 in.jumpPressed = false;
-                if (allInSameVeh && in.vehicleMenu) {
+                if (guestVehMenuActive) {
                     in.aimRight = in.aimUp = 0;
                     in.aim = in.fire = false;
                     in.handbrake = false;
                 }
             }
-            c.vehicleMenu=allInSameVeh && in.vehicleMenu;
+            c.vehicleMenu = guestVehMenuActive;
+            if (guestVehMenuActive && hasInteractFocus) {
+                const CoopInteractFocus focus{c.actor.lo, c.actor.hi, 1u, {}};
+                shvi::invoke<std::int32_t>(kPublishCoopInteractFocus, &focus);
+                c.interactFocusActive = true;
+            } else if (!c.storageHeld) {
+                release_interact_focus(c, hasInteractFocus);
+            }
             if (valid(c.heldBoot) && (in.entryHeld || in.interactHeld)) {
                 // While the shared menu has focus, A/B and LB are navigation.
                 in.jumpPressed=in.crouchPressed=in.wheelHeld=false;

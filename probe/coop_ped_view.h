@@ -27,3 +27,13 @@ struct alignas(16) CoopPedControl {
 inline constexpr std::int32_t kCoopPedUnbound      = 0;
 inline constexpr std::int32_t kCoopPedApplied      = 1;
 inline constexpr std::int32_t kCoopPedJumpAccepted = 2; // bit 1 set when jumpPulse succeeded
+
+struct alignas(16) CoopInteractFocus {
+    std::uint64_t pedLo;
+    std::uint64_t pedHi;
+    std::uint8_t enabled; // 0 = release, 1 = redirect script PLAYER_PED_ID/GET_PLAYER_PED to ped
+    std::uint8_t reserved[7];
+};
+
+inline constexpr std::int32_t kCoopInteractUnbound = 0;
+inline constexpr std::int32_t kCoopInteractApplied = 1;

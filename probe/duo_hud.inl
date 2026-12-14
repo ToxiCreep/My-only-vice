@@ -64,6 +64,12 @@ if (!clones.empty() && !menuBlocksGameplay && !cinematicView && screenFadedIn &&
                 }
             }
             if (!list.empty()) Submit(menuRenderer,list);
+        } else {
+            clear_guest_prompts(p2, hasNativePrompts);
         }
+    } else {
+        clear_guest_prompts(p2, hasNativePrompts);
     }
+} else if (!clones.empty()) {
+    clear_guest_prompts(clones.front(), hasNativePrompts);
 }

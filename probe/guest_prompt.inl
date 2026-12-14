@@ -1,6 +1,8 @@
-// Project the actual vehicle part or partner every frame. No screen-space fallback.
+// Project the actual vehicle part or partner every frame. Prefer native 3D game prompts (_UI_PROMPT_*).
 using Hint=CloneSlot::Hint;
-if (hasScreenCoord && p2.hint!=Hint::None && !p2.wheel.open) {
+if (p2.hint==Hint::None || p2.wheel.open) {
+    clear_guest_prompts(p2, hasNativePrompts);
+} else if (hasScreenCoord) {
     const auto hint=p2.hint;
     const bool board=hint==Hint::Board || hint==Hint::Take;
     const bool boot=hint==Hint::Open || hint==Hint::Close || hint==Hint::Storage;
@@ -38,12 +40,61 @@ if (hasScreenCoord && p2.hint!=Hint::None && !p2.wheel.open) {
         if (hint==Hint::Use && p2.activityPoint) return p2.activityPoint;
         return {};
     }();
+    const char* text=hint==Hint::Take ? "TOMAR VEHICULO" : board ? "SUBIR" : hint==Hint::Open ? "ABRIR" :
+        hint==Hint::Partner ? "TOMAR LA MANO" : boot ? "CERRAR" : "INTERACTUAR";
+    bool nativeShown = false;
+    if (hasNativePrompts && point && finite(*point)) {
+        const std::uint32_t actionHash = board ? joaat("INPUT_ENTER") : joaat("INPUT_CONTEXT");
+        if (p2.nativePromptHint != hint || p2.nativePromptMain == 0) {
+            clear_guest_prompts(p2, hasNativePrompts);
+            const std::int32_t mainId = A::_UI_PROMPT_REGISTER_BEGIN();
+            if (mainId != 0) {
+                A::_UI_PROMPT_SET_CONTROL_ACTION(mainId, actionHash);
+                shvi::invoke<void>(shvi::sdk::EngineHash("_0xD1E3705136AD7FE8"), mainId, text);
+                A::_UI_PROMPT_CONTEXT_SET_POINT(mainId, *point);
+                A::_UI_PROMPT_CONTEXT_SET_RADIUS(mainId, 6.0f);
+                if (hasPromptStdMode) A::_UI_PROMPT_SET_STANDARD_MODE(mainId, 0);
+                A::_UI_PROMPT_SET_ENABLED(mainId, true);
+                A::_UI_PROMPT_SET_VISIBLE(mainId, true);
+                A::_UI_PROMPT_REGISTER_END(mainId);
+                p2.nativePromptMain = mainId;
+                p2.nativePromptHint = hint;
+            }
+            if (hint == Hint::Storage && p2.nativePromptMain != 0) {
+                const std::int32_t subId = A::_UI_PROMPT_REGISTER_BEGIN();
+                if (subId != 0) {
+                    Vec3 subPt = *point;
+                    subPt.z += 0.22f;
+                    A::_UI_PROMPT_SET_CONTROL_ACTION(subId, joaat("INPUT_OPEN_VEHICLE_TRUNK_MENU"));
+                    shvi::invoke<void>(shvi::sdk::EngineHash("_0xD1E3705136AD7FE8"), subId, "INVENTARIO");
+                    A::_UI_PROMPT_CONTEXT_SET_POINT(subId, subPt);
+                    A::_UI_PROMPT_CONTEXT_SET_RADIUS(subId, 6.0f);
+                    if (hasPromptHoldMode) A::_UI_PROMPT_SET_HOLD_INDEFINITELY_MODE(subId);
+                    A::_UI_PROMPT_SET_ENABLED(subId, true);
+                    A::_UI_PROMPT_SET_VISIBLE(subId, true);
+                    A::_UI_PROMPT_REGISTER_END(subId);
+                    p2.nativePromptSub = subId;
+                }
+            }
+        }
+        if (p2.nativePromptMain != 0) {
+            A::_UI_PROMPT_CONTEXT_SET_POINT(p2.nativePromptMain, *point);
+            if (p2.nativePromptSub != 0) {
+                Vec3 subPt = *point;
+                subPt.z += 0.22f;
+                A::_UI_PROMPT_CONTEXT_SET_POINT(p2.nativePromptSub, subPt);
+            }
+            nativeShown = true;
+        }
+    } else if (hasNativePrompts) {
+        clear_guest_prompts(p2, hasNativePrompts);
+    }
+
     alignas(8) float x=0;
     alignas(8) float y=0;
-    if (point && finite(*point) && A::GET_SCREEN_COORD_FROM_WORLD_COORD(*point,shvi_p2u(&x),shvi_p2u(&y)) &&
+    if (!nativeShown && point && finite(*point) &&
+        A::GET_SCREEN_COORD_FROM_WORLD_COORD(*point,shvi_p2u(&x),shvi_p2u(&y)) &&
         x>.035f && x<.965f && y>.055f && y<.915f) {
-        const char* text=hint==Hint::Take ? "TOMAR VEHÍCULO" : board ? "SUBIR" : hint==Hint::Open ? "ABRIR" :
-            hint==Hint::Partner ? "TOMAR LA MANO" : boot ? "CERRAR" : "INTERACTUAR";
         auto row=[&](float at,const char* action) {
             const bool flip=x>.77f;
             const auto align=flip ? Align::Right : Align::Left;
@@ -77,6 +128,6 @@ if (hasScreenCoord && p2.hint!=Hint::None && !p2.wheel.open) {
             list.push_back({DrawCmd::Text,tx,at-17*py,0,0,white,action,.40f,font::Bold,align});
         };
         row(y,text);
-        if (hint==Hint::Storage) row(y-52*py,"MANTÉN PARA INVENTARIO");
+        if (hint==Hint::Storage) row(y-52*py,"MANTEN PARA INVENTARIO");
     }
 }

@@ -36,24 +36,9 @@ if (!available || (keyboardGuest && in.vehTogglePressed)) {
         c.promptCar=find_nearest_vehicle(cpos,kPassengerEntryRadius);
         c.activityPoint.reset();
         c.scenarioNear=false;
-        if (canScanScenario && !c.crouched && !c.jump.started && (!checkAir || !A::IS_ENTITY_IN_AIR(c.actor))) {
-            // Script arrays store capacity in the first cell. Only the count is used.
-            std::array<std::uint64_t,33> points{4};
-            const int count=A::GET_SCENARIO_POINTS_IN_AREA(cpos,reach,shvi_p2u(points.data()));
-            c.scenarioNear=count>0 && count<=4;
-            if (c.scenarioNear && canLocateActivity) {
-                float best=reach*reach;
-                for (int n=0;n<count;n++) {
-                    const Ref point{points[1+n*2],points[2+n*2]};
-                    if (!valid(point) || !A::DOES_SCENARIO_POINT_EXIST(point)) continue;
-                    Vec3 where=A::_GET_SCENARIO_POINT_COORDS(point,false);
-                    if (!finite(where) || dist_sq(cpos,where)>best) continue;
-                    best=dist_sq(cpos,where);
-                    where.z+=.4f;
-                    c.activityPoint=where;
-                }
-            }
-        }
+        // GET_SCENARIO_POINTS_IN_AREA (0x445F170 -> 0x44833D4) expects a dynamic rage::atArray script
+        // vector and faults on a fixed stack buffer whenever >4 scenario points exist in range.
+        (void)canScanScenario; (void)canLocateActivity; (void)reach;
     }
     const Ref nearby=c.promptCar;
     const bool carHere=valid(nearby) && A::DOES_ENTITY_EXIST(nearby) && (!hasIsDead || !A::IS_ENTITY_DEAD(nearby));

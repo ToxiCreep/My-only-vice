@@ -14,6 +14,8 @@ constexpr std::uintptr_t kGetJumpCompRva        = 0x05295A0;
 constexpr std::uintptr_t kGetJumpVariantRva     = 0x52DD5F0;
 constexpr std::uintptr_t kRequestJumpRva        = 0x40D8EE0;
 constexpr std::uintptr_t kCheckJumpOrClimbRva   = 0x0BC11E0;
+constexpr std::uintptr_t kCheckClimbRva         = 0x0BC14A0;
+constexpr std::uintptr_t kDispatchClimbRva      = 0x40E04E0;
 constexpr std::uintptr_t kPlayerPedIdWrapRva    = 0x4504480;
 constexpr std::uintptr_t kGetPlayerPedWrapRva   = 0x45013E0;
 constexpr std::uintptr_t kEntityMakeRefRva      = 0x02A6520;
@@ -81,6 +83,8 @@ using GetJumpCompFn        = std::uint8_t* (*)(std::uint32_t entityId);
 using GetJumpVariantFn     = std::uint8_t (*)(std::uint32_t entityId, int a2);
 using RequestJumpFn        = std::uint8_t (*)(void* jumpCompPlus10, NativeJumpArgs* args, std::uint32_t* flags);
 using CheckJumpOrClimbFn   = std::uint8_t (*)(void* ped, std::uint8_t variantBool);
+using CheckClimbFn         = void (*)(void* jumpCompPlus10, NativeJumpArgs* args);
+using DispatchClimbFn      = std::uint8_t (*)(std::uint32_t entityId, std::uint16_t bits);
 using NativeWrapFn         = void (*)(void* nativeCtx);
 using EntityMakeRefInnerFn = void (*)(void* obj, std::uint64_t* outRef, std::uint32_t kind);
 
@@ -97,6 +101,8 @@ inline GetJumpCompFn getJumpComp = nullptr;
 inline GetJumpVariantFn getJumpVariant = nullptr;
 inline RequestJumpFn requestJump = nullptr;
 inline CheckJumpOrClimbFn checkJumpOrClimb = nullptr;
+inline CheckClimbFn checkClimb = nullptr;
+inline DispatchClimbFn dispatchClimb = nullptr;
 
 inline SRWLOCK stateLock = SRWLOCK_INIT;
 inline void* activePedPtr = nullptr;
@@ -104,11 +110,13 @@ inline std::uint32_t activePedId = 0;
 inline CoopPedControl activeCtrl{};
 inline std::uint64_t lastPublishMs = 0;
 inline std::atomic<void*> activePedFast{nullptr};
+inline std::atomic<bool> activeCrouchFast{false};
 inline void* focusPedPtr = nullptr;
 inline std::uint64_t lastFocusMs = 0;
 inline std::atomic<void*> focusPedFast{nullptr};
 inline std::atomic<bool> observedProcessTasks{false};
 inline std::atomic<bool> observedJumpDispatch{false};
+inline std::atomic<bool> observedClimbDispatch{false};
 inline std::atomic<bool> observedFocusRedirect{false};
 inline bool hooksInstalled = false;
 inline bool focusHooksInstalled = false;
@@ -214,6 +222,7 @@ inline void ClearActiveLocked() {
     activeCtrl = {};
     lastPublishMs = 0;
     activePedFast.store(nullptr, std::memory_order_release);
+    activeCrouchFast.store(false, std::memory_order_release);
     ResetVirtualActions();
 }
 
@@ -286,20 +295,67 @@ inline void SehWriteDesiredHeadingForJump(std::uint32_t entityId, float headingR
     }
 }
 
-inline bool SehDispatchNativeJump(void* ped, std::uint32_t entityId, bool moving, bool allowClimb) {
+inline void SehSyncNativeCrouch(std::uint32_t entityId, bool crouched) {
     __try {
-        std::uint8_t variantBool = getJumpVariant ? getJumpVariant(entityId, 0) : 0u;
-        if (allowClimb && checkJumpOrClimb) {
-            if (checkJumpOrClimb(ped, variantBool) != 0) {
-                return true;
-            }
-        }
+        if (!getPedMotionData || !entityId) return;
+        std::uint8_t* md = getPedMotionData(entityId);
+        if (!md) return;
+        // Verified in 0x1B7A192 / 0x1B7A4CB: CPedMotionData+0x14 (current) and +0x18 (desired) stance enum (1=crouch).
+        const std::int32_t stance = crouched ? 1 : 0;
+        *reinterpret_cast<std::int32_t*>(md + 0x14) = stance;
+        *reinterpret_cast<std::int32_t*>(md + 0x18) = stance;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+inline void SehResetClimbAsyncProbe(std::uint32_t entityId) {
+    __try {
+        if (!getPedMotionData || !entityId) return;
+        std::uint8_t* md = getPedMotionData(entityId);
+        if (!md) return;
+        std::uint8_t* det = *reinterpret_cast<std::uint8_t**>(md + 0x1710);
+        if (!det) return;
+        std::uint8_t* probe = *reinterpret_cast<std::uint8_t**>(det + 0x20);
+        if (!probe) return;
+        // 0x0BC4511 requires asyncProbe->state (+0x4F0) == 0 for non-g_PlayerPed peds to pass CanClimb.
+        *reinterpret_cast<std::int32_t*>(probe + 0x4F0) = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+inline bool SehDispatchNativeJump(void* ped, std::uint32_t entityId, bool moving, bool allowClimb, bool* outClimbed = nullptr) {
+    if (outClimbed) *outClimbed = false;
+    __try {
         if (!getJumpComp || !requestJump) return false;
         std::uint8_t* comp = getJumpComp(entityId);
         if (!comp || *reinterpret_cast<void* const*>(comp) != ped ||
             *reinterpret_cast<void* const*>(comp + 0x460) != ped) {
             return false;
         }
+        std::uint8_t variantBool = getJumpVariant ? getJumpVariant(entityId, 0) : 0u;
+        // Always reset per-frame check cache at comp+0x452 (comp+0x10+0x442) and result bits at comp+0x454.
+        // Without clearing comp+0x452, 0x0BC14A0 (CheckClimb) permanently skips after the first press on P2.
+        comp[0x452] = 0u;
+        comp[0x454] = 0u;
+
+        if (allowClimb && checkClimb && dispatchClimb) {
+            SehResetClimbAsyncProbe(entityId);
+            NativeJumpArgs climbArgs{};
+            if (variantBool) climbArgs.variant = 0x21u;
+            // Bit 2 (0x4) in args.bits bypasses the stationary stick-magnitude threshold at 0x0BC4445
+            // so pressing Jump while pressed against a ledge/wall runs the synchronous 15C3660 climb probe.
+            climbArgs.bits = 4u;
+            checkClimb(comp + 0x10, &climbArgs);
+            if ((comp[0x454] & 4u) != 0u) {
+                if (dispatchClimb(entityId, static_cast<std::uint16_t>(climbArgs.bits)) != 0u) {
+                    if (outClimbed) *outClimbed = true;
+                    return true;
+                }
+            }
+            comp[0x452] = 0u;
+            comp[0x454] = 0u;
+        }
+
         NativeJumpArgs args{};
         if (variantBool) args.variant = 0x21u;
         std::uint32_t jumpFlags = moving ? 0x10100u : 0x10180u;
@@ -367,8 +423,12 @@ std::uint8_t ProcessTasksDetour(void* pedIntel, std::uint8_t flag) {
         if (!observedProcessTasks.exchange(true, std::memory_order_relaxed)) {
             SHVI_LOG("coop ped: direct 1:1 ped task spoofing active (ped=%p id=%u)", ped, pedId);
         }
+        const bool holdCrouch = activeCrouchFast.load(std::memory_order_acquire);
+        if (holdCrouch) SehSyncNativeCrouch(pedId, true);
         PedSpoofGuard guard(ped, g_p2ControlBuf);
-        return originalProcessTasks(pedIntel, flag);
+        const std::uint8_t ret = originalProcessTasks(pedIntel, flag);
+        if (holdCrouch) SehSyncNativeCrouch(pedId, true);
+        return ret;
     }
     return originalProcessTasks(pedIntel, flag);
 }
@@ -534,6 +594,9 @@ std::int32_t Publish(const CoopPedControl* input) {
     clean.desiredBlend = ClampAxis(clean.desiredBlend, 0.0f, 3.0f);
     clean.enabled = 1u;
 
+    const bool prevCrouch = activeCrouchFast.load(std::memory_order_relaxed);
+    const bool wantCrouch = (clean.flags & kCoopPedFlagCrouch) != 0u;
+
     AcquireSRWLockExclusive(&stateLock);
     EnsureP2ControlReady();
     SetVirtualActionValue(kActSprint, (clean.flags & kCoopPedFlagSprint) ? 1.0f : 0.0f);
@@ -544,15 +607,20 @@ std::int32_t Publish(const CoopPedControl* input) {
     SetVirtualActionValue(kActAccurateAim, (clean.flags & kCoopPedFlagAim) ? 1.0f : 0.0f);
     SetVirtualActionValue(kActMoveLR, clean.moveLR);
     SetVirtualActionValue(kActMoveUD, clean.moveUD);
-    SetVirtualActionValue(kActDuck, (clean.flags & kCoopPedFlagCrouch) ? 1.0f : 0.0f);
+    SetVirtualActionValue(kActDuck, wantCrouch ? 1.0f : 0.0f);
     SetVirtualActionValue(kActReload, (clean.flags & kCoopPedFlagReload) ? 1.0f : 0.0f);
 
     activePedPtr = ped;
     activePedId = entityId;
     activeCtrl = clean;
     lastPublishMs = GetTickCount64();
+    activeCrouchFast.store(wantCrouch, std::memory_order_release);
     activePedFast.store(ped, std::memory_order_release);
     ReleaseSRWLockExclusive(&stateLock);
+
+    if (wantCrouch || prevCrouch) {
+        SehSyncNativeCrouch(entityId, wantCrouch);
+    }
 
     std::int32_t result = kCoopPedApplied;
 
@@ -563,9 +631,12 @@ std::int32_t Publish(const CoopPedControl* input) {
         if (moving) {
             SehWriteDesiredHeadingForJump(entityId, clean.desiredHeading);
         }
-        if (SehDispatchNativeJump(ped, entityId, moving, allowClimb)) {
+        bool climbed = false;
+        if (SehDispatchNativeJump(ped, entityId, moving, allowClimb, &climbed)) {
             result |= kCoopPedJumpAccepted;
-            if (!observedJumpDispatch.exchange(true, std::memory_order_relaxed)) {
+            if (climbed && !observedClimbDispatch.exchange(true, std::memory_order_relaxed)) {
+                SHVI_LOG("coop ped: direct 1:1 native climb/vault dispatched (ped=%p id=%u)", ped, entityId);
+            } else if (!climbed && !observedJumpDispatch.exchange(true, std::memory_order_relaxed)) {
                 SHVI_LOG("coop ped: direct 1:1 native jump/climb dispatched (ped=%p id=%u moving=%d climb=%d)",
                          ped, entityId, moving ? 1 : 0, allowClimb ? 1 : 0);
             }
@@ -592,6 +663,10 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
                                                0xF0, 0x01, 0x00, 0x00, 0x48, 0x89};
     constexpr std::uint8_t checkJumpPrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x78,
                                              0x31, 0xC0, 0x84, 0xD2, 0xBA, 0x21};
+    constexpr std::uint8_t checkClimbPrefix[]{0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+                                              0x30, 0x8A, 0x81, 0x42, 0x04, 0x00};
+    constexpr std::uint8_t dispatchClimbPrefix[]{0x56, 0x48, 0x83, 0xEC, 0x40, 0x89,
+                                                 0xD6, 0xE8, 0xB4, 0x90, 0x44, 0xFC};
 
     const auto matches = [base, size](std::uintptr_t rva, const auto& bytes) {
         if (rva + sizeof(bytes) > size) return false;
@@ -606,7 +681,9 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
         !matches(kGetJumpCompRva, getJumpCompPrefix) ||
         !matches(kGetJumpVariantRva, getJumpVarPrefix) ||
         !matches(kRequestJumpRva, requestJumpPrefix) ||
-        !matches(kCheckJumpOrClimbRva, checkJumpPrefix)) {
+        !matches(kCheckJumpOrClimbRva, checkJumpPrefix) ||
+        !matches(kCheckClimbRva, checkClimbPrefix) ||
+        !matches(kDispatchClimbRva, dispatchClimbPrefix)) {
         SHVI_LOG("coop ped: engine signature mismatch");
         return;
     }
@@ -618,6 +695,8 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
     getJumpVariant = reinterpret_cast<GetJumpVariantFn>(base + kGetJumpVariantRva);
     requestJump = reinterpret_cast<RequestJumpFn>(base + kRequestJumpRva);
     checkJumpOrClimb = reinterpret_cast<CheckJumpOrClimbFn>(base + kCheckJumpOrClimbRva);
+    checkClimb = reinterpret_cast<CheckClimbFn>(base + kCheckClimbRva);
+    dispatchClimb = reinterpret_cast<DispatchClimbFn>(base + kDispatchClimbRva);
 
     const auto createHook = [base](std::uintptr_t rva, auto detour, auto& original) {
         void* trampoline = nullptr;

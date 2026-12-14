@@ -29,6 +29,24 @@ constexpr std::uint32_t kPropAiHandbrake = 0xCB2448C6u;
 constexpr std::uint32_t kPropBrakeLights = 0x72510704u;
 constexpr std::uint32_t kPropWriteFlags  = 0u;
 constexpr std::uint64_t kMaxStaleMs      = 350ull;
+constexpr std::size_t kVehControlSize    = 0x38C0;
+constexpr std::size_t kVehActionSize     = 0x160;
+constexpr std::size_t kVehHistorySize    = 0x30;
+constexpr std::size_t kVehNumActions     = 4;
+// Vehicle CControl slots read by 0x02D4930 / 0x02D49D0 inside VehPhysicsTick -> 0x02D3C40
+constexpr std::size_t kVehSlotMoveLR     = 0x2CB8;
+constexpr std::size_t kVehSlotMoveUD     = 0x2CBC;
+constexpr std::size_t kVehSlotAltLR1     = 0x2E70;
+constexpr std::size_t kVehSlotAltLR2     = 0x2E98;
+constexpr std::size_t kVehSlotAltLR3     = 0x2ED8;
+
+struct alignas(16) VehVirtualActionEntry {
+    std::uint8_t bytes[kVehActionSize];
+};
+
+struct alignas(16) VehVirtualHistoryEntry {
+    std::uint8_t bytes[kVehHistorySize];
+};
 
 using EntityResolveFn  = void* (*)(const std::uint64_t* ref);
 using ComputeVehCtrlFn  = std::uintptr_t (*)(void* veh, void* controlOut);
@@ -66,8 +84,59 @@ inline std::atomic<bool> observedApply{false};
 inline std::atomic<bool> observedBlock{false};
 inline bool hooksInstalled = false;
 
+inline alignas(16) std::uint8_t g_p2VehControlBuf[kVehControlSize]{};
+inline VehVirtualActionEntry g_p2VehEntries[kVehNumActions]{};
+inline VehVirtualHistoryEntry g_p2VehHistory[kVehNumActions]{};
+inline bool g_p2VehControlReady = false;
+
 inline thread_local bool t_inCoopWrite = false;
 inline thread_local std::uint32_t t_spoofDriverEntityId = 0;
+
+inline void InitVehVirtualAction(std::size_t slotOffset, std::uint16_t idx) {
+    *reinterpret_cast<std::uint16_t*>(g_p2VehControlBuf + slotOffset) = idx;
+    *(g_p2VehControlBuf + slotOffset + 2) = 1u;
+
+    auto& entry = g_p2VehEntries[idx].bytes;
+    if (entry[0x158] == 2u) return;
+    std::memset(entry, 0, sizeof(entry));
+    entry[0x158] = 2u;
+
+    std::uint8_t* io = entry + 0xD0;
+    *reinterpret_cast<std::uint32_t*>(io + 0x04) = 1u;
+    *reinterpret_cast<void**>(io + 0x08) = &g_p2VehHistory[idx];
+    *reinterpret_cast<float*>(io + 0x40) = 1.0f;
+    *(io + 0x45) = 1u;
+    *(io + 0x46) = 0u;
+    *reinterpret_cast<std::uint32_t*>(io + 0x48) = 0u;
+}
+
+inline void EnsureVehControlReady() {
+    if (g_p2VehControlReady) return;
+    std::memset(g_p2VehControlBuf, 0, sizeof(g_p2VehControlBuf));
+    std::memset(g_p2VehEntries, 0, sizeof(g_p2VehEntries));
+    std::memset(g_p2VehHistory, 0, sizeof(g_p2VehHistory));
+    *reinterpret_cast<void**>(g_p2VehControlBuf + 0x308) = g_p2VehEntries;
+    g_p2VehControlBuf[0x2A45] = 1u;
+    InitVehVirtualAction(kVehSlotMoveLR, 1u);
+    InitVehVirtualAction(kVehSlotAltLR1, 1u);
+    InitVehVirtualAction(kVehSlotAltLR2, 1u);
+    InitVehVirtualAction(kVehSlotAltLR3, 1u);
+    InitVehVirtualAction(kVehSlotMoveUD, 2u);
+    g_p2VehControlReady = true;
+}
+
+inline void SetVehVirtualValue(std::uint16_t idx, float val) {
+    auto* h = g_p2VehHistory[idx].bytes;
+    *reinterpret_cast<float*>(h + 0x0C) = *reinterpret_cast<float*>(h + 0x04);
+    *reinterpret_cast<float*>(h + 0x04) = val;
+}
+
+inline void ResetVehVirtualValues() {
+    if (!g_p2VehControlReady) return;
+    for (std::size_t i = 1; i < kVehNumActions; ++i) {
+        std::memset(g_p2VehHistory[i].bytes, 0, kVehHistorySize);
+    }
+}
 
 inline float ClampAxis(float v, float lo, float hi) {
     if (!std::isfinite(v)) return 0.0f;
@@ -129,6 +198,7 @@ inline void ClearActiveLocked() {
     activeCtrl = {};
     lastPublishMs = 0;
     activeCtrlCompFast.store(nullptr, std::memory_order_release);
+    ResetVehVirtualValues();
 }
 
 inline void ClearActive() {
@@ -262,7 +332,9 @@ std::uint8_t IsPlayerPedAltDetour(std::uint32_t entityId) {
 
 void* GetPlayerInfoDetour(void* ped, std::uint8_t checkAlive) {
     if (t_spoofDriverEntityId && ped && imageBase && SehMatchEntityId(ped, t_spoofDriverEntityId)) {
-        return reinterpret_cast<void*>(imageBase + kPlayerInfoRva);
+        // Return P2's isolated virtual CControl so P1's stick never bleeds into 0x02D3C40 -> 0x02D4930.
+        return g_p2VehControlReady ? static_cast<void*>(g_p2VehControlBuf)
+                                   : reinterpret_cast<void*>(imageBase + kPlayerInfoRva);
     }
     if (coop_spoof::t_spoofPedPtr && ped == coop_spoof::t_spoofPedPtr && coop_spoof::t_spoofControlPtr) {
         return coop_spoof::t_spoofControlPtr;
@@ -359,6 +431,9 @@ std::int32_t Publish(const CoopVehicleControl* input) {
     clean.enabled = 1u;
 
     AcquireSRWLockExclusive(&stateLock);
+    EnsureVehControlReady();
+    SetVehVirtualValue(1u, -clean.steer);
+    SetVehVirtualValue(2u, 0.0f);
     activeVehPtr = veh;
     activeDriverId = driverId;
     activeCtrl = clean;
@@ -449,6 +524,7 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
         return;
     }
 
+    EnsureVehControlReady();
     hooksInstalled = true;
     table.Bind<std::int32_t(const CoopVehicleControl*)>(EngineHash("VI_COOP_VEHICLE_CONTROL"), &Publish);
     SHVI_LOG("coop vehicle: direct 1:1 vehicle control hooks installed");

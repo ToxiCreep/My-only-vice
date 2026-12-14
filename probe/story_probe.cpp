@@ -5,6 +5,7 @@
 #include "coop_ped_bridge.h"
 #include "coop_menu.h"
 #include "duo_core.h"
+#include "duo_presence.h"
 #include "coop_input_bridge.h"
 #include <algorithm>
 #include <array>
@@ -318,6 +319,8 @@ struct CloneSlot {
     bool wasSprinting = false;
     bool sprintLatched = false;
     bool prevSprintBtn = false;
+    std::uint64_t sprintIdleSinceMs = 0;
+    std::uint64_t vehMenuGraceUntilMs = 0;
     bool wasInVeh = false;
     bool wasAiming = false;
     bool armed = false;
@@ -2121,7 +2124,7 @@ std::optional<GuestMotion> guest_motion(const CloneInput& in,bool crouched,
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(mag) ||
         mag<=.08f || x*x+y*y<.00001f) return std::nullopt;
     const float strength=std::min(mag,1.f);
-    const bool run=in.sprint && !in.walk && !crouched && strength>.6f;
+    const bool run=in.sprint && !in.walk && !crouched && strength>.25f;
     const float rate=(crouched ? .76f : in.walk ? .8f : 1.f)*(.56f+.44f*strength);
     return GuestMotion{wrap_rad(std::atan2(-x,y)),run ? 2.2f : crouched ? .75f : .45f+.55f*strength,rate};
 }
@@ -2445,6 +2448,7 @@ void run(void*) {
     while (!valid(player = A::PLAYER_PED_ID()) || !A::IS_PLAYER_PLAYING(A::GET_PLAYER_INDEX()) ||
            (hasGameplayView && !A::IS_GAMEPLAY_CAM_RENDERING()) ||
            (hasScreenFade && !A::IS_SCREEN_FADED_IN())) {
+        duo_presence::Tick(now_ms(), false, false);
         api->script_wait(250);
     }
     api->log("story_probe: gameplay visible, waiting for deliberate clone creation");
@@ -2625,6 +2629,7 @@ void run(void*) {
         api->script_wait((!pendingSpawns.empty() || !clones.empty() || coopCam.active || menu.IsOpen()) ? 0 : 30);
 
         std::uint64_t tNow = now_ms();
+        duo_presence::Tick(tNow, !clones.empty(), !clones.empty() && clones.front().wasInVeh);
         if (guest.dirty && writeProfile && tNow >= saveAt) {
             if (coop_input::SavePreferences(profilePath,guest.encode())) guest.dirty = false;
             else api->log("DUO: cannot save P2 profile");
@@ -3716,6 +3721,11 @@ void run(void*) {
             #include "guest_vehicle.inl"
             const bool guestVehMenuActive = inVeh && in.vehicleMenu && !menuBlocksGameplay &&
                 (allInSameVeh || hasInteractFocus);
+            if (inVeh && in.vehicleMenu && !menuBlocksGameplay) {
+                c.vehMenuGraceUntilMs = tNow + 500;
+            } else if (!inVeh || menuBlocksGameplay) {
+                c.vehMenuGraceUntilMs = 0;
+            }
             if (inVeh) {
                 c.crouched = false;
                 c.interactionHeld = in.interactHeld;
@@ -3728,7 +3738,29 @@ void run(void*) {
                 }
             }
             c.vehicleMenu = guestVehMenuActive;
-            if (guestVehMenuActive && hasInteractFocus) {
+            bool p1OpeningVehMenu = false;
+            if (primaryPad == InputDevice::Keyboard || autoProtUsesKeyboard) {
+                p1OpeningVehMenu = key_down(0x25);
+            } else {
+                const int p1Slot = primaryPad == InputDevice::Pad0 ? 0 : static_cast<int>(primaryPad) - 1;
+                if (p1Slot >= 0 && p1Slot < 4 && padConnected[p1Slot]) {
+                    p1OpeningVehMenu = (padStates[p1Slot].Gamepad.wButtons & kXInputDpadLeft) != 0;
+                }
+            }
+            // Vehicle submenu focus rules:
+            // - If P2 is passenger while P1 drives, NEVER steal PLAYER_PED_ID() from P1 (the driver),
+            //   otherwise the native vehicle submenu disables driver options.
+            // - If P2 is driver, publish interact focus proactively once seated (when P1 isn't opening
+            //   its own menu or boarding/leaving) so frame 0 of D-pad Left already sees P2 as driver.
+            const bool guestVehMenuLatch = inVeh && !menuBlocksGameplay &&
+                (guestVehMenuActive || tNow < c.vehMenuGraceUntilMs);
+            const bool p2ProactiveDriverFocus = inVeh && driving && !menuBlocksGameplay && !p1OpeningVehMenu &&
+                tNow >= c.leavePendingUntilMs && tNow >= p1LeavingUntil &&
+                (!allInSameVeh || (ride.confirmed && !ride.approaching));
+            const bool wantVehFocus = hasInteractFocus &&
+                ((driving && (guestVehMenuLatch || p2ProactiveDriverFocus)) ||
+                 (!driving && !allInSameVeh && guestVehMenuLatch));
+            if (wantVehFocus) {
                 const CoopInteractFocus focus{c.actor.lo, c.actor.hi, 1u, {}};
                 shvi::invoke<std::int32_t>(kPublishCoopInteractFocus, &focus);
                 c.interactFocusActive = true;
@@ -3761,12 +3793,35 @@ void run(void*) {
                 if (c.wheel.open) { in.aim = in.fire = false; in.aimRight = in.aimUp = 0; }
             }
             // Sample L3 even on frames consumed by aim, menus or vehicle control.
+            // Keep a short 280ms stick-idle grace window so clicking L3 slightly before pushing
+            // the stick or briefly recentering during a turn never drops sprint.
             const bool sprintEdge=in.sprint && !c.prevSprintBtn;
             c.prevSprintBtn=in.sprint;
             const float stickMag=std::hypot(in.moveFwd,in.moveRight);
-            if (inVeh || menuBlocksGameplay || c.wheel.open || c.crouched || in.crouchPressed ||
-                in.aim || in.fire || stickMag<=.08f) c.sprintLatched=false;
-            else if (sprintEdge) c.sprintLatched=!c.sprintLatched;
+            if (inVeh || menuBlocksGameplay || c.wheel.open || in.crouchPressed || in.aim || in.fire) {
+                c.sprintLatched=false;
+                c.sprintIdleSinceMs=0;
+            } else {
+                if (sprintEdge) {
+                    if (c.crouched) {
+                        c.crouched=false;
+                        c.wasCrouchedMoving=false;
+                        if (forcePosture) A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_idle"),false,0,false);
+                        c.sprintLatched=true;
+                    } else {
+                        c.sprintLatched=!c.sprintLatched;
+                    }
+                    c.sprintIdleSinceMs=0;
+                } else if (c.crouched) {
+                    c.sprintLatched=false;
+                    c.sprintIdleSinceMs=0;
+                } else if (stickMag<=.08f) {
+                    if (!c.sprintIdleSinceMs) c.sprintIdleSinceMs=tNow;
+                    else if (tNow-c.sprintIdleSinceMs>=280) c.sprintLatched=false;
+                } else {
+                    c.sprintIdleSinceMs=0;
+                }
+            }
             in.sprint=in.sprint || c.sprintLatched;
             c.focus = clampf(c.focus + dt * (!driving && in.aim ? -0.065f : 0.11f), 0.f, 1.f);
             if (in.reloadPressed && !inVeh && !menuBlocksGameplay && !in.vehicleMenu &&
@@ -4100,10 +4155,9 @@ void run(void*) {
                     A::SET_ENTITY_HEADING(c.actor, aimHdg);
                 }
 
-                // The strafe task stands up even with a crouch motion state. Keep
-                // the existing locomotion task while tracking a crouched target.
-                if (c.crouched && canDuck && stickMag<=.08f && !c.wasMoving && in.crouchPressed)
-                    A::TASK_DUCK(c.actor,-1);
+                // Keep native crouch posture without calling TASK_DUCK (which fights movement).
+                if (c.crouched && forcePosture && stickMag<=.08f && !c.wasMoving && (in.crouchPressed || freshAim))
+                    A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_idle"),false,1,false);
                 if (!c.crouched && hasAimWalkTask) {
                     const bool walking = stickMag > .08f;
                     Vec3 go = cpos;
@@ -4142,7 +4196,8 @@ void run(void*) {
                 c.lastAimLock = {};
                 // A moving guest receives its locomotion task below, without a one-frame stop.
                 if (stickMag<=.08f && !c.wasMoving) {
-                    if (c.crouched && canDuck) A::TASK_DUCK(c.actor, -1);
+                    if (c.crouched && forcePosture) A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_idle"),false,1,false);
+                    else if (c.crouched && canDuck) A::TASK_DUCK(c.actor, -1);
                     else if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
                 }
             }
@@ -4164,17 +4219,23 @@ void run(void*) {
                     const bool wantSprint = in.sprint && !c.crouched && motion->blend > 1.05f;
                     const bool wantCrouchWalk = c.crouched;
                     const bool postureSwitch = (wantSprint != c.wasSprinting) || (wantCrouchWalk != c.wasCrouchedMoving);
+                    const bool enteringMotion = !c.wasMoving;
                     if (motion->refresh(c,tNow) || postureSwitch) {
                         const auto h=motion->heading;
                         const float reach=duo::walkLookahead(motion->blend);
                         const Vec3 destination{cpos.x-reach*std::sin(h),cpos.y+reach*std::cos(h),cpos.z};
                         if (hasMaxBlend)
                             A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, wantSprint ? 3.0f : 1.0f);
-                        // Straight walk removes navmesh detours; crouched walk holds crouch without repeating FORCE_PED_MOTION_STATE.
-                        if (hasGoStraight && !c.crouched) go_straight_to_coord(c.actor,destination,motion->blend,h);
+                        // Use direct straight locomotion for both standing and crouched movement so navmesh
+                        // detours never snag P2 against curbs/props or reset crouch posture.
+                        if (hasGoStraight) go_straight_to_coord(c.actor,destination,motion->blend,h);
                         else A::TASK_GO_TO_COORD_ANY_MEANS(c.actor,destination,motion->blend,Ref{},false,0,0.f);
-                        if (wantCrouchWalk && forcePosture)
-                            A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_walk"),false,0,false);
+                        // Apply native persistent crouch motion state (arg4=1) ONLY on entering crouch-walk
+                        // or posture switch — never on every direction refresh — so the walk cycle never restarts.
+                        if (wantCrouchWalk && forcePosture && (postureSwitch || enteringMotion))
+                            A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_walk"),false,1,false);
+                        else if (!wantCrouchWalk && c.wasCrouchedMoving && forcePosture)
+                            A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_walk"),false,0,false);
                         c.walkHeading=h;
                         c.walkBlend=motion->blend;
                         c.walkAt=tNow;
@@ -4194,7 +4255,10 @@ void run(void*) {
                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,1.f);
                     if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor,1.f);
                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor,0.f);
-                    if (c.crouched && canDuck) A::TASK_DUCK(c.actor,-1);
+                    if (c.crouched && forcePosture) {
+                        if (hasStand) A::TASK_STAND_STILL(c.actor,200);
+                        A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_idle"),false,1,false);
+                    } else if (c.crouched && canDuck) A::TASK_DUCK(c.actor,-1);
                     else if (hasStand) A::TASK_STAND_STILL(c.actor,200);
                     else if (hasClearTask) A::CLEAR_PED_TASKS(c.actor,false,false);
                 }

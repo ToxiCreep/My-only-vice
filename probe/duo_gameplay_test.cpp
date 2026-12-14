@@ -4,7 +4,8 @@
 namespace {
 std::uint64_t hashValue, args[12], out[3], seats[4]{2,0,0,0};
 int entries, entrySeat, entryPed;
-int pushed, writes, openLid, closeLid, ducks, clears, hands;
+int pushed, writes, openLid, closeLid, ducks, clears, hands, motionForces;
+std::uint32_t lastMotionHash;
 bool dropFirst, bootOpen, withBoot;
 int engine=-1, lamps=-1, lower=-1, raiseWindow=-1;
 int storageCalls,pointsNear,scenarioCalls;
@@ -56,7 +57,7 @@ std::uint64_t* invoke() {
     else if (hashValue==shvi_engine_hash("IS_VEHICLE_DOOR_FULLY_OPEN")) out[0]=bootOpen;
     else if (hashValue==shvi_engine_hash("SET_VEHICLE_DOOR_OPEN")) {++openLid;bootOpen=true;}
     else if (hashValue==shvi_engine_hash("SET_VEHICLE_DOOR_SHUT")) {++closeLid;bootOpen=false;}
-    else if (hashValue==shvi_engine_hash("FORCE_PED_MOTION_STATE")) out[0]=1;
+    else if (hashValue==shvi_engine_hash("FORCE_PED_MOTION_STATE")) {++motionForces; lastMotionHash=static_cast<std::uint32_t>(args[2]); out[0]=1;}
     else if (hashValue==shvi_engine_hash("TASK_DUCK")) ++ducks;
     else if (hashValue==shvi_engine_hash("CLEAR_PED_TASKS")) ++clears;
     else if (hashValue==shvi_engine_hash("SET_CONTROL_VALUE_NEXT_FRAME") &&
@@ -247,9 +248,9 @@ int main() {
     action(7000,kXInputB); action(7050,kXInputB);
     CHECK(c.crouched && !openLid);
     action(7410,0);
-    CHECK(ducks==1 && clears==1);
+    CHECK(motionForces==1 && lastMotionHash==joaat("motionstate_crouch_idle") && ducks==0);
     action(7450,kXInputB);
-    CHECK(clears==2);
+    CHECK(motionForces==2 && lastMotionHash==joaat("motionstate_idle") && clears==1);
     CHECK(!c.crouched);
     action(7550,kXInputDpadRight); action(8400,kXInputDpadRight);
     CHECK(openLid==1 && !closeLid);

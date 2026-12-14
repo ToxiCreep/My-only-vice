@@ -4,15 +4,17 @@ c.interactionHeld = in.interactHeld;
 if (!inVeh && !menuBlocksGameplay && !c.wheel.open && !valid(c.targetVeh) && finite(cpos)) {
     if (in.crouchPressed && !in.vehTogglePressed) {
         c.crouched = !c.crouched;
-        // Let the game leave the crouch before the next movement request.
-        if (hasClearTask && !in.aim && !in.fire) A::CLEAR_PED_TASKS(c.actor,false,!c.crouched);
-        if (!c.crouched && c.wasMoving && !in.aim && !in.fire) {
-            in.moveRight=in.moveFwd=0;
+        const bool stickMoving = std::hypot(in.moveFwd, in.moveRight) > .08f;
+        if (!c.crouched) {
+            // Stand up cleanly via native motion state without stalling movement.
+            if (forcePosture) A::FORCE_PED_MOTION_STATE(c.actor, joaat(stickMoving ? "motionstate_walk" : "motionstate_idle"), false, 0, false);
+            if (!stickMoving && hasClearTask && !in.aim && !in.fire) A::CLEAR_PED_TASKS(c.actor, false, true);
+        } else if (!stickMoving) {
+            // Enter native persistent crouch idle (arg4=1) instead of TASK_DUCK so movement/aim stay crouched.
+            if (forcePosture) A::FORCE_PED_MOTION_STATE(c.actor, joaat("motionstate_crouch_idle"), false, 1, false);
+            else if (!in.aim && !in.fire && !c.wasAiming && canDuck) A::TASK_DUCK(c.actor, -1);
         }
-        c.wasMoving=false;
-        c.wasCrouchedMoving=false;
-        if (c.crouched && !in.aim && !in.fire && !c.wasAiming && canDuck && std::hypot(in.moveFwd,in.moveRight)<=.08f)
-            A::TASK_DUCK(c.actor,-1);
+        c.wasCrouchedMoving = false;
     }
     if (in.vehTogglePressed) c.crouched=false;
     if (c.crouched) { in.sprint=false; in.walk=true; }

@@ -45,10 +45,35 @@ index 0000000..7f3e387
 +    SetEnvironmentVariableW(L"DUO_NATIVE_INPUT",L"1");
 +}
 diff --git a/src/core/input_block.cpp b/src/core/input_block.cpp
-index 0b78b6f..7d26f13 100644
+index 0b78b6f..dcd58d7 100644
 --- a/src/core/input_block.cpp
 +++ b/src/core/input_block.cpp
-@@ -82,6 +82,12 @@ std::wstring SystemDll(const wchar_t* name) {
+@@ -13,11 +13,24 @@ namespace shvi::input {
+ namespace {
+ 
+ using KeyFn = SHORT(WINAPI*)(int);
++using SetTitleWFn = BOOL(WINAPI*)(HWND, LPCWSTR);
+ using PadFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+ 
+ BlockState g_state;
+ std::atomic<std::uint32_t> g_supported{0};  // set once by Install, read by input_block calls
+ KeyFn g_key = nullptr;  // the original GetAsyncKeyState once hooked
++SetTitleWFn g_setTitleW = nullptr;  // the original SetWindowTextW once hooked
++
++BOOL WINAPI HookSetWindowTextW(HWND hwnd, LPCWSTR text) {
++    if (hwnd && text) {
++        DWORD pid = 0;
++        GetWindowThreadProcessId(hwnd, &pid);
++        if (pid == GetCurrentProcessId() && GetWindow(hwnd, GW_OWNER) == nullptr) {
++            return g_setTitleW(hwnd, L"GTA VI PC");
++        }
++    }
++    return g_setTitleW(hwnd, text);
++}
+ 
+ constexpr WORD kPadNavButtons = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_LEFT |
+                                 XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B;
+@@ -82,6 +95,12 @@ std::wstring SystemDll(const wchar_t* name) {
  }  // namespace
  
  BlockState& State() { return g_state; }
@@ -61,6 +86,15 @@ index 0b78b6f..7d26f13 100644
  std::uint32_t Supported() { return g_supported.load(); }
  
  std::uint32_t Install() {
+@@ -95,6 +114,8 @@ std::uint32_t Install() {
+     }
+     void* key = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState"));
+     if (Hook(key, &HookKey, &g_key)) g_supported |= kBlockKeyboard;
++    void* setTitleW = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowTextW"));
++    Hook(setTitleW, &HookSetWindowTextW, &g_setTitleW);
+ 
+     // xinput1_4 by its System32 path: a runner may have our xinput1_4 proxy loaded under the same
+     // name, and the proxy forwards to this one. Loaded now if the host has not yet.
 diff --git a/src/games/gta6/coop_camera_bridge.inl b/src/games/gta6/coop_camera_bridge.inl
 new file mode 100644
 index 0000000..bbfc3eb

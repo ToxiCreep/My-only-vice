@@ -16,7 +16,6 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -27,11 +26,11 @@ constexpr wchar_t kWindowTitle[] = L"GTA VI PC";
 constexpr char kDefaultImageUrl[] =
     "https://raw.githubusercontent.com/ToxiCreep/My-only-vice/main/native/gta-vi-logo.png";
 
-struct BrandingState {
+struct BrandingWorker {
     HICON bigIcon = nullptr;
     HICON smallIcon = nullptr;
+    HWND appliedHwnd = nullptr;
     bool iconsReady = false;
-    std::uint64_t lastApplyMs = 0;
 
     void ensureIcons() {
         if (iconsReady) return;
@@ -48,8 +47,8 @@ struct BrandingState {
         if (!bigIcon) bigIcon = smallIcon;
     }
 
-    static BOOL CALLBACK EnumProc(HWND hwnd, LPARAM lp) {
-        auto* self = reinterpret_cast<BrandingState*>(lp);
+    static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM lp) {
+        auto* out = reinterpret_cast<HWND*>(lp);
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid != GetCurrentProcessId()) return TRUE;
@@ -59,29 +58,38 @@ struct BrandingState {
         if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 200 || (rc.bottom - rc.top) < 120) {
             return TRUE;
         }
-        if (self->bigIcon) {
-            SendMessageTimeoutW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(self->bigIcon),
-                                SMTO_ABORTIFHUNG, 100, nullptr);
-            SetClassLongPtrW(hwnd, GCLP_HICON, reinterpret_cast<LONG_PTR>(self->bigIcon));
-        }
-        if (self->smallIcon) {
-            SendMessageTimeoutW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(self->smallIcon),
-                                SMTO_ABORTIFHUNG, 100, nullptr);
-            SetClassLongPtrW(hwnd, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(self->smallIcon));
-        }
-        wchar_t curTitle[128]{};
-        GetWindowTextW(hwnd, curTitle, 128);
-        if (std::wcscmp(curTitle, kWindowTitle) != 0) {
-            SetWindowTextW(hwnd, kWindowTitle);
-        }
-        return TRUE;
+        *out = hwnd;
+        return FALSE;
     }
 
-    void tick(std::uint64_t nowMs) {
-        if (lastApplyMs && nowMs - lastApplyMs < 3000) return;
-        lastApplyMs = nowMs;
+    void pollOnce() {
+        HWND hwnd = nullptr;
+        EnumWindows(&FindGameWindowProc, reinterpret_cast<LPARAM>(&hwnd));
+        if (!hwnd || !IsWindow(hwnd)) return;
+
         ensureIcons();
-        EnumWindows(&EnumProc, reinterpret_cast<LPARAM>(this));
+
+        // Always use non-blocking PostMessageW / SendMessageTimeoutW from this background thread
+        // (NEVER from the game script fiber) so the UI message pump can never deadlock.
+        if (hwnd != appliedHwnd) {
+            if (bigIcon) {
+                PostMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
+            }
+            if (smallIcon) {
+                PostMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+            }
+            appliedHwnd = hwnd;
+        }
+
+        wchar_t curTitle[128]{};
+        DWORD_PTR res = 0;
+        if (SendMessageTimeoutW(hwnd, WM_GETTEXT, 128, reinterpret_cast<LPARAM>(curTitle),
+                                SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &res) != 0) {
+            if (std::wcscmp(curTitle, kWindowTitle) != 0) {
+                SendMessageTimeoutW(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(kWindowTitle),
+                                    SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &res);
+            }
+        }
     }
 };
 
@@ -150,28 +158,11 @@ DiscordConfig LoadDiscordConfig() {
     return cfg;
 }
 
-class DiscordRpc {
+class PresenceService {
 public:
-    void start() {
+    void ensureStarted() {
         if (started_.exchange(true)) return;
-        cfg_ = LoadDiscordConfig();
-        if (cfg_.appId.empty()) return;
-        startEpoch_ = static_cast<std::int64_t>(std::time(nullptr));
         std::thread([this] { run(); }).detach();
-    }
-
-    void update(bool hasP2, bool inVeh) {
-        if (cfg_.appId.empty()) return;
-        std::string details = hasP2 ? "My Only Vice - Co-op (Jason + Lucia)" : "My Only Vice - Modo Historia";
-        std::string state = inVeh
-            ? (hasP2 ? "Conduciendo en Vice City (2 jugadores)" : "Conduciendo en Vice City")
-            : (hasP2 ? "Explorando Vice City (2 jugadores)" : "Explorando Vice City");
-        std::lock_guard<std::mutex> lk(mu_);
-        if (details != details_ || state != state_) {
-            details_ = std::move(details);
-            state_ = std::move(state);
-            dirty_ = true;
-        }
     }
 
 private:
@@ -225,89 +216,77 @@ private:
     }
 
     void run() {
+        const DiscordConfig cfg = LoadDiscordConfig();
+        const std::int64_t startEpoch = static_cast<std::int64_t>(std::time(nullptr));
+        BrandingWorker branding;
         HANDLE pipe = INVALID_HANDLE_VALUE;
-        std::uint64_t lastSendMs = 0;
+        bool activitySent = false;
+        std::uint64_t lastPipeTryMs = 0;
         std::uint32_t nonce = 1;
+
+        // Wait briefly so Vodka finishes creating its D3D12 swapchain and main window cleanly.
+        Sleep(1500);
+
         for (;;) {
-            if (pipe == INVALID_HANDLE_VALUE) {
-                pipe = OpenDiscordPipe();
-                if (pipe == INVALID_HANDLE_VALUE) {
-                    Sleep(10000);
-                    continue;
+            branding.pollOnce();
+
+            if (!cfg.appId.empty()) {
+                const std::uint64_t nowMs = GetTickCount64();
+                if (pipe == INVALID_HANDLE_VALUE && (!lastPipeTryMs || nowMs - lastPipeTryMs >= 10000)) {
+                    lastPipeTryMs = nowMs;
+                    pipe = OpenDiscordPipe();
+                    if (pipe != INVALID_HANDLE_VALUE) {
+                        const std::string hello = "{\"v\":1,\"client_id\":\"" + EscapeJson(cfg.appId) + "\"}";
+                        if (WriteFrame(pipe, 0u, hello)) {
+                            Sleep(400);
+                            DrainPipe(pipe);
+                            activitySent = false;
+                        } else {
+                            CloseHandle(pipe);
+                            pipe = INVALID_HANDLE_VALUE;
+                        }
+                    }
                 }
-                const std::string hello = "{\"v\":1,\"client_id\":\"" + EscapeJson(cfg_.appId) + "\"}";
-                if (!WriteFrame(pipe, 0u, hello)) {
+                if (pipe != INVALID_HANDLE_VALUE && !activitySent) {
+                    // Minimal clean activity: Discord displays only "Playing GTA VI PC" + GTA VI logo + timer.
+                    char buf[768];
+                    std::snprintf(
+                        buf, sizeof(buf),
+                        "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                        "\"timestamps\":{\"start\":%lld},"
+                        "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"GTA VI PC\"}"
+                        "}},\"nonce\":\"duo-%u\"}",
+                        static_cast<unsigned long>(GetCurrentProcessId()),
+                        static_cast<long long>(startEpoch),
+                        EscapeJson(cfg.imageKey).c_str(),
+                        nonce++);
+                    if (WriteFrame(pipe, 1u, buf)) {
+                        activitySent = true;
+                    } else {
+                        CloseHandle(pipe);
+                        pipe = INVALID_HANDLE_VALUE;
+                    }
+                }
+                if (pipe != INVALID_HANDLE_VALUE && !DrainPipe(pipe)) {
                     CloseHandle(pipe);
                     pipe = INVALID_HANDLE_VALUE;
-                    Sleep(10000);
-                    continue;
+                    activitySent = false;
                 }
-                Sleep(400);
-                DrainPipe(pipe);
-                std::lock_guard<std::mutex> lk(mu_);
-                dirty_ = true;
             }
 
-            bool shouldSend = false;
-            std::string details, state;
-            const std::uint64_t nowMs = GetTickCount64();
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (dirty_ && (!lastSendMs || nowMs - lastSendMs >= 15000)) {
-                    details = details_;
-                    state = state_;
-                    dirty_ = false;
-                    shouldSend = true;
-                }
-            }
-            if (shouldSend) {
-                char buf[1024];
-                std::snprintf(
-                    buf, sizeof(buf),
-                    "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
-                    "\"details\":\"%s\",\"state\":\"%s\","
-                    "\"timestamps\":{\"start\":%lld},"
-                    "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"GTA VI PC - My Only Vice\"}"
-                    "}},\"nonce\":\"duo-%u\"}",
-                    static_cast<unsigned long>(GetCurrentProcessId()),
-                    EscapeJson(details).c_str(),
-                    EscapeJson(state).c_str(),
-                    static_cast<long long>(startEpoch_),
-                    EscapeJson(cfg_.imageKey).c_str(),
-                    nonce++);
-                if (!WriteFrame(pipe, 1u, buf)) {
-                    CloseHandle(pipe);
-                    pipe = INVALID_HANDLE_VALUE;
-                    continue;
-                }
-                lastSendMs = nowMs;
-            }
-            if (pipe != INVALID_HANDLE_VALUE && !DrainPipe(pipe)) {
-                CloseHandle(pipe);
-                pipe = INVALID_HANDLE_VALUE;
-            }
-            Sleep(1500);
+            Sleep(2500);
         }
     }
 
-    DiscordConfig cfg_{};
     std::atomic<bool> started_{false};
-    std::int64_t startEpoch_ = 0;
-    std::mutex mu_;
-    std::string details_ = "My Only Vice - Co-op (Jason + Lucia)";
-    std::string state_ = "En Vice City";
-    bool dirty_ = true;
 };
 
-BrandingState g_branding;
-DiscordRpc g_discord;
+PresenceService g_service;
 
 } // namespace
 
-void Tick(std::uint64_t nowMs, bool hasP2, bool inVeh) {
-    g_branding.tick(nowMs);
-    g_discord.start();
-    g_discord.update(hasP2, inVeh);
+void Tick(std::uint64_t, bool, bool) {
+    g_service.ensureStarted();
 }
 
 } // namespace duo_presence

@@ -53,8 +53,28 @@ auto guestAim = [&](CloneSlot& c, const CloneInput& input, Vec3 origin, bool fre
             c.flick.armed = std::max(std::abs(input.aimRight),std::abs(input.aimUp)) < .32f;
         }
     }
-    if (!valid(c.lastAimLock))
-        return c.reticle = {origin.x + 25.f * camFx,origin.y + 25.f * camFy,origin.z + .4f};
+    if (fresh) {
+        c.freeAimYaw = 0.f;
+        c.freeAimPitch = 0.f;
+        c.freeAimAt = tNow;
+    }
+    if (!valid(c.lastAimLock)) {
+        const float aimDt = c.freeAimAt && tNow > c.freeAimAt
+            ? std::min(0.05f, float(tNow - c.freeAimAt) / 1000.f) : 0.016f;
+        c.freeAimAt = tNow;
+        if (std::fabs(input.aimRight) > 0.12f)
+            c.freeAimYaw = std::clamp(c.freeAimYaw - input.aimRight * 2.1f * aimDt, -1.15f, 1.15f);
+        if (std::fabs(input.aimUp) > 0.12f)
+            c.freeAimPitch = std::clamp(c.freeAimPitch + input.aimUp * 1.6f * aimDt, -0.55f, 0.55f);
+        const float cs = std::cos(c.freeAimYaw), sn = std::sin(c.freeAimYaw);
+        const float dirX = camFx * cs - camFy * sn;
+        const float dirY = camFx * sn + camFy * cs;
+        const float dirZ = std::sin(c.freeAimPitch);
+        return c.reticle = {origin.x + 25.f * dirX, origin.y + 25.f * dirY, origin.z + .4f + 25.f * dirZ};
+    }
+    c.freeAimYaw = 0.f;
+    c.freeAimPitch = 0.f;
+    c.freeAimAt = tNow;
     Vec3 base = A::GET_ENTITY_COORDS(c.lastAimLock,true);
     if (c.vehicleLock) return c.reticle = base;
     const char* bone = "skel_spine3";

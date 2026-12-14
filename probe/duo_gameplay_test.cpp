@@ -274,20 +274,24 @@ int main() {
     bootOpen=false; // Lid moving when the second press arrives.
     action(13200,0); action(14200,kXInputDpadRight);
     CHECK(closeLid==2 && hands==1);
-    // A slow approach must not consume the native task's protection window.
     duo::Jump j;
-    CHECK(!j.runningStride(true,.04f) && !j.runningStride(false,1.45f));
-    CHECK(j.runningStride(true,1.70f) && !j.runningStride(false,2.53f));
-    CHECK(j.runningStride(false,2.91f) && !j.runningStride(true,NAN));
-    CHECK(j.start(true,false,100) && !j.issue(110,false));
-    CHECK(j.issue(700,true) && !j.issue(730,true));
-    CHECK(j.protect(false,1450) && !j.protect(false,1550));
-    CHECK(j.protect(true,2000) && !j.protect(true,2700));
-    CHECK(!j.start(true,true,1880) && !j.start(false,true,1910));
-    CHECK(j.start(false,false,1950) && j.issue(1950,true));
-    CHECK(!j.start(true,true,2070) && !j.start(false,false,2900));
-    CHECK(!j.queued && j.start(true,false,3000));
-    CHECK(!j.issue(3800,true) && !j.protect(false,3800));
+    CHECK(!duo::requestPlayerJump(&j,&j,false));
+    CHECK(!duo::requestPlayerJump(nullptr,&j,true));
+    CHECK(!duo::requestPlayerJump(&j,nullptr,true));
+    const void* foreign = &j;
+    CHECK(!duo::requestPlayerJump(&j,&foreign,false));
+    CHECK(j.start(true,false,100) && !j.start(false,false,110));
+    CHECK(!j.protect(false,99));
+    duo::Jump early;
+    CHECK(early.start(true,false,100) && early.protect(true,220));
+    CHECK(!early.start(true,true,450) && early.start(false,false,510));
+    CHECK(early.protect(false,520) && !early.seenActive);
+    CHECK(j.protect(false,949) && !j.protect(false,950));
+    CHECK(j.protect(true,2099) && !j.protect(true,2100));
+    CHECK(!j.start(true,true,2150) && !j.start(false,true,2180));
+    CHECK(j.start(false,false,2200) && !j.queued);
+    CHECK(!j.start(true,true,2500) && !j.start(false,false,3300));
+    CHECK(!j.queued && j.start(true,false,3310));
     CHECK(duo::drivePowerMultiplier(0.f) == 1.f && duo::drivePowerMultiplier(.15f) == 1.f);
     CHECK(duo::drivePowerMultiplier(1.f) > 2.1f && duo::drivePowerMultiplier(.5f) > 1.f);
     shvi::ui::DrawList shapes;

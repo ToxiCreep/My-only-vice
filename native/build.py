@@ -30,7 +30,9 @@ for path, target in [(here/'duo_input.inl', sdl/'src/joystick'),
                      (here.parent/'probe/coop_camera_bridge.inl', shvi/'src/games/gta6'),
                      (here.parent/'probe/coop_camera_view.h', shvi/'src/games/gta6'),
                      (here.parent/'probe/coop_vehicle_bridge.inl', shvi/'src/games/gta6'),
-                     (here.parent/'probe/coop_vehicle_view.h', shvi/'src/games/gta6')]:
+                     (here.parent/'probe/coop_vehicle_view.h', shvi/'src/games/gta6'),
+                     (here.parent/'probe/coop_ped_bridge.inl', shvi/'src/games/gta6'),
+                     (here.parent/'probe/coop_ped_view.h', shvi/'src/games/gta6')]:
     if path.read_bytes() != (target/path.name).read_bytes():
         shutil.copyfile(path, target/path.name)
 

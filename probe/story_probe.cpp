@@ -1,6 +1,8 @@
 #include "trainer.hpp"
 #include "coop_camera_view.h"
 #include "coop_vehicle_view.h"
+#include "coop_ped_view.h"
+#include "coop_ped_bridge.h"
 #include "coop_menu.h"
 #include "duo_core.h"
 #include "coop_input_bridge.h"
@@ -321,6 +323,10 @@ struct CloneSlot {
     bool armed = false;
     bool cheatPowerBoosted = false;
     bool directVehControlActive = false;
+    bool directPedControlActive = false;
+    float freeAimYaw = 0.0f;
+    float freeAimPitch = 0.0f;
+    std::uint64_t freeAimAt = 0;
     Ref engineStartedVeh{};
     int lastDriveAction = -1;
     duo::Steering steering;
@@ -664,6 +670,7 @@ Vec3 spot_in_front(Ref player, bool hasForward, float dist) {
 bool build_cam_basis_3d(Vec3 camPos, Vec3 lookTarget, Vec3& outFwd, Vec3& outRight, Vec3& outUp);
 constexpr auto kPublishCoopView = shvi::sdk::EngineHash("VI_COOP_SCENE_CAMERA");
 constexpr auto kPublishCoopVehicle = shvi::sdk::EngineHash("VI_COOP_VEHICLE_CONTROL");
+constexpr auto kPublishCoopPed = shvi::sdk::EngineHash("VI_COOP_PED_CONTROL");
 
 // Shared camera for the story player and the clone.
 struct CoopCamera {
@@ -1801,7 +1808,7 @@ bool reload_guest(CloneSlot& c,std::uint32_t id,std::uint64_t now,bool hasMaxCli
     const int loaded=guest_clip_size(c,id,hasMaxClip);
     if (c.clipAmmoLeft>=loaded) return false;
     if (hasReload) A::MAKE_PED_RELOAD(c.actor);
-    c.reloadUntilMs=now+1800;
+    c.reloadUntilMs=now+1350;
     c.clipAmmoLeft=loaded; // Infinite reserve: always reload a full magazine.
     return true;
 }
@@ -1818,10 +1825,10 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
         const std::uint32_t grp = A::GET_WEAPONTYPE_GROUP(weaponHash);
         if (grp == joaat("GROUP_SMG")) { intervalMs = 90; }
         else if (grp == joaat("GROUP_MG")) { intervalMs = 100; }
-        else if (grp == joaat("GROUP_RIFLE")) { intervalMs = 130; }
+        else if (grp == joaat("GROUP_RIFLE")) { intervalMs = 105; }
         else if (grp == joaat("GROUP_SHOTGUN")) { intervalMs = 850; pellets = 6; spread = 0.05f; }
         else if (grp == joaat("GROUP_SNIPER")) { intervalMs = 1200; }
-        else if (grp == joaat("GROUP_PISTOL")) { intervalMs = 300; }
+        else if (grp == joaat("GROUP_PISTOL")) { intervalMs = 210; }
     }
     if (now - c.lastShotMs < intervalMs) return;
 
@@ -1843,6 +1850,18 @@ void fire_clone_weapon(CloneSlot& c, std::uint32_t weaponHash, Vec3 aimPos, std:
         if (valid(gun) && A::DOES_ENTITY_EXIST(gun)) {
             Vec3 gp = A::GET_ENTITY_COORDS(gun, true);
             if (finite(gp)) from = gp;
+        }
+    }
+    {
+        const float dx = aimPos.x - from.x;
+        const float dy = aimPos.y - from.y;
+        const float dz = aimPos.z - from.z;
+        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (len > 0.65f) {
+            const float push = 0.42f / len;
+            from.x += dx * push;
+            from.y += dy * push;
+            from.z += dz * push;
         }
     }
 
@@ -1911,6 +1930,15 @@ void release_direct_veh_control(CloneSlot& c, bool hasDirectVehCtrl) {
     }
     c.directVehControlActive = false;
     c.engineStartedVeh = {};
+}
+
+void release_direct_ped_control(CloneSlot& c, bool hasDirectPedCtrl) {
+    if (!c.directPedControlActive) return;
+    if (hasDirectPedCtrl) {
+        const CoopPedControl off{};
+        shvi::invoke<std::int32_t>(kPublishCoopPed, &off);
+    }
+    c.directPedControlActive = false;
 }
 
 bool seat_occupied(Ref vehicle, int seat, Ref except = {}) {
@@ -2151,8 +2179,6 @@ void run(void*) {
     const bool hasStand         = has("TASK_STAND_STILL");
     const bool hasClearTask     = has("CLEAR_PED_TASKS");
     const bool hasGoStraight    = has("TASK_GO_STRAIGHT_TO_COORD");
-    const bool hasRunState      = has("IS_PED_RUNNING");
-    const bool hasSpeed         = has("GET_ENTITY_SPEED");
     const bool canSteer = hasGoStraight || has("TASK_GO_TO_COORD_ANY_MEANS");
     if (!canSteer) api->log("DUO: guest walking unsupported by runtime");
     const bool checkAir = has("IS_ENTITY_IN_AIR");
@@ -2160,7 +2186,6 @@ void run(void*) {
     const bool reportsJump = has("IS_PED_JUMPING");
     const bool canHealth = has("GET_ENTITY_HEALTH") && has("GET_ENTITY_MAX_HEALTH");
     const bool canStamina = has("_GET_PED_STAMINA") && has("_GET_PED_MAX_STAMINA");
-    const bool hasJump = has("TASK_JUMP");
     const bool hasInfClip = has("SET_PED_INFINITE_AMMO_CLIP");
     const bool checkVault = has("IS_PED_VAULTING");
     const bool readEnter         = has("IS_CONTROL_JUST_PRESSED");
@@ -2301,6 +2326,7 @@ void run(void*) {
     CoopCamera coopCam;
     coopCam.supported = hasCamCoord && hasGameplayView && api->native_exists(kPublishCoopView);
     const bool hasDirectVehCtrl = api->native_exists(kPublishCoopVehicle);
+    const bool hasDirectPedCtrl = api->native_exists(kPublishCoopPed);
 
     const auto clear_npc_behavior = [&](Ref ped) {
         if (hasAmbientAnims) A::SET_PED_CAN_PLAY_AMBIENT_ANIMS(ped, false);
@@ -2552,7 +2578,10 @@ void run(void*) {
             partnerCall.stop();
             removeUntil=0;
             if (!clones.empty() && clones.front().storyPartner) {
-                for (auto& c : clones) release_direct_veh_control(c, hasDirectVehCtrl);
+                for (auto& c : clones) {
+                    release_direct_veh_control(c, hasDirectVehCtrl);
+                    release_direct_ped_control(c, hasDirectPedCtrl);
+                }
                 clones.clear();
             }
             pendingSpawns.clear();
@@ -2684,6 +2713,7 @@ void run(void*) {
             api->log(story ? "DUO: released story partner" : "DUO: guest unavailable");
             ride = {}; boarding = {}; inputBridge.ShareVehicle(0);
             release_direct_veh_control(*it, hasDirectVehCtrl);
+            release_direct_ped_control(*it, hasDirectPedCtrl);
             it = clones.erase(it);
             if (fallback) request_create(0);
             else if (hidden) {
@@ -2705,6 +2735,7 @@ void run(void*) {
             if (selected == clones.end()) return false;
             if (!release_actor(*selected)) return false;
             release_direct_veh_control(*selected, hasDirectVehCtrl);
+            release_direct_ped_control(*selected, hasDirectPedCtrl);
             clones.erase(selected);
             if (g_demoTarget == slotId + 1) set_demo_target(0);
             update_hud_ready(clones, coopCam.renderConfirmed, winmmPads);
@@ -3656,60 +3687,72 @@ void run(void*) {
                 !valid(c.targetVeh) && !c.jump.started) {
                 reload_guest(c,clone_effective_weapon(c,hasGetCurWpn,hasHeldWpn),tNow,hasMaxClip,hasReload);
             }
+            auto publishDirectPed = [&](bool driveMotion, bool jumpPulse, float heading, float blend) -> std::int32_t {
+                if (!hasDirectPedCtrl || inVeh || !finite(cpos) || menuBlocksGameplay ||
+                    device == InputDevice::None || c.wheel.open || valid(c.targetVeh)) {
+                    release_direct_ped_control(c, hasDirectPedCtrl);
+                    return kCoopPedUnbound;
+                }
+                std::uint32_t pflags = 0u;
+                if (in.sprint && !c.crouched) pflags |= kCoopPedFlagSprint;
+                if (in.jumpPressed || c.jump.started) pflags |= kCoopPedFlagJump;
+                if (c.crouched) pflags |= kCoopPedFlagCrouch;
+                if (in.aim || c.wasAiming) pflags |= kCoopPedFlagAim;
+                if (in.fire) pflags |= kCoopPedFlagFire;
+                if (in.reloadPressed) pflags |= kCoopPedFlagReload;
+                if (stickMag > 0.08f) pflags |= kCoopPedFlagMoving;
+                if (!c.crouched && !in.aim && !in.fire) pflags |= kCoopPedFlagAllowClimb;
+                if (driveMotion) pflags |= kCoopPedFlagDriveMotion;
+                const CoopPedControl pc{
+                    c.actor.lo, c.actor.hi,
+                    in.moveRight, in.moveFwd,
+                    heading, blend,
+                    pflags, 1u, jumpPulse ? 1u : 0u, {0, 0}
+                };
+                const std::int32_t res = shvi::invoke<std::int32_t>(kPublishCoopPed, &pc);
+                c.directPedControlActive = (res & kCoopPedApplied) != 0;
+                return res;
+            };
             // Protect the native jump from competing locomotion and aim tasks.
-            if (inVeh || !finite(cpos) || !hasJump) c.jump = {};
+            if (inVeh || !finite(cpos) || !valid(player) || !api->entity_ptr) c.jump = {};
             else if (in.jumpPressed || c.jump.queued || c.jump.started) {
                 const bool airborne = checkAir && A::IS_ENTITY_IN_AIR(c.actor);
                 const bool active = airborne || (reportsJump && A::IS_PED_JUMPING(c.actor));
-                auto runningStride = [&]() {
-                    return hasSpeed && duo::Jump::runningStride(hasRunState && A::IS_PED_RUNNING(c.actor),
-                                                                A::GET_ENTITY_SPEED(c.actor));
-                };
                 const bool blocked = (checkSwim && A::IS_PED_SWIMMING(c.actor)) ||
                                      (checkClimb && A::IS_PED_CLIMBING(c.actor)) ||
                                      (checkVault && A::IS_PED_VAULTING(c.actor)) ||
                                      (hasIsRagdoll && A::IS_PED_RAGDOLL(c.actor));
                 if (blocked) {
+                    c.wasMoving=c.wasCrouchedMoving=c.wasSprinting=false;
                     c.jump = {};
+                    publishDirectPed(false, false, c.walkHeading, 0.0f);
                     continue;
                 }
                 if (menuBlocksGameplay || device==InputDevice::None || c.wheel.open) {
                     c.jump.queued=0;
-                    if (!c.jump.issuedAt) c.jump={};
                 } else if (c.jump.start(in.jumpPressed,active,tNow)) {
-                    clear_clone_veh_target(c);
-                    if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,1.f);
-                    if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor,3.f);
-                    // Preserve a live running stride. Walking at ~1.45 m/s can
-                    // set both native flags without ever leaving the ground.
-                    const bool running = c.wasMoving && !c.crouched && !c.wasAiming && runningStride();
-                    if (!running && hasGoStraight) {
-                        float dx=camFx*in.moveFwd+camRx*in.moveRight;
-                        float dy=camFy*in.moveFwd+camRy*in.moveRight;
-                        if (std::hypot(dx,dy)<=.08f && hasForward) {
-                            const auto fwd=A::GET_ENTITY_FORWARD_VECTOR(c.actor);
-                            dx=fwd.x; dy=fwd.y;
-                        }
-                        const float len=std::hypot(dx,dy);
-                        if (std::isfinite(len) && len>.01f) {
-                            const Vec3 dest{cpos.x+dx*4.f/len,cpos.y+dy*4.f/len,cpos.z};
-                            go_straight_to_coord(c.actor,dest,2.2f,wrap_rad(std::atan2(-dx,dy)));
-                        }
+                    bool accepted = false;
+                    if (hasDirectPedCtrl) {
+                        const std::int32_t res = publishDirectPed(false, true, c.walkHeading, c.walkBlend);
+                        accepted = (res & kCoopPedJumpAccepted) != 0;
+                    } else {
+                        accepted = duo::requestPlayerJump(api->entity_ptr(&player),
+                            api->entity_ptr(&c.actor),stickMag>.08f);
                     }
-                    c.wasMoving=true; // Replace or stop the approach when protection ends.
-                    c.walkAt=0;
-                    c.crouched=c.wasCrouchedMoving=c.wasSprinting=c.wasAiming=false;
-                    c.lastAimLock={};
-                    if (c.jump.issue(tNow,running || !hasGoStraight)) A::TASK_JUMP(c.actor,false);
+                    if (accepted) {
+                        if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,1.f);
+                        if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor,3.f);
+                        clear_clone_veh_target(c);
+                        c.crouched=c.wasCrouchedMoving=c.wasSprinting=c.wasAiming=false;
+                        c.lastAimLock={};
+                        c.walkAt=0;
+                    } else c.jump={};
                 }
                 if (c.jump.protect(active,tNow)) {
-                    if (!active && !c.jump.issuedAt && tNow>c.jump.started) {
-                        const bool ready=runningStride() || tNow-c.jump.started>=600;
-                        if (c.jump.issue(tNow,ready)) A::TASK_JUMP(c.actor,false);
-                    }
+                    publishDirectPed(false, false, c.walkHeading, c.walkBlend);
                     continue;
                 }
-                c.jump.started=c.jump.issuedAt=0;
+                c.jump.started=0;
             }
             // Never let native AI start autonomous combat or fleeing on a clone when its player isn't aiming/firing
             if (!c.storyPartner && !inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
@@ -3802,6 +3845,7 @@ void run(void*) {
 
             // --- Vehicle control (clone drives whenever in seat -1) ---
             if (inVeh) {
+                release_direct_ped_control(c, hasDirectPedCtrl);
                 if (tNow < c.leavePendingUntilMs) {
                     release_direct_veh_control(c, hasDirectVehCtrl);
                     continue;
@@ -3944,8 +3988,10 @@ void run(void*) {
                 clear_clone_veh_target(c);
                 const bool freshAim = !c.wasAiming;
                 c.wasAiming = true;
-                c.wasMoving = false;
-                if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
+                if (!c.crouched) {
+                    c.wasMoving = false;
+                    if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor, 1.0f);
+                }
 
                 const Vec3 aimPos = guestAim(c,in,cpos,freshAim,{});
                 const Ref target = c.lastAimLock;
@@ -3967,8 +4013,11 @@ void run(void*) {
                     A::SET_ENTITY_HEADING(c.actor, aimHdg);
                 }
 
-                // Strafe while aiming, or hold aim stance with arms up when standing still
-                if (hasAimWalkTask) {
+                // The strafe task stands up even with a crouch motion state. Keep
+                // the existing locomotion task while tracking a crouched target.
+                if (c.crouched && canDuck && stickMag<=.08f && !c.wasMoving && in.crouchPressed)
+                    A::TASK_DUCK(c.actor,-1);
+                if (!c.crouched && hasAimWalkTask) {
                     const bool walking = stickMag > .08f;
                     Vec3 go = cpos;
                     float aimSpeed = 0.0f;
@@ -3978,17 +4027,15 @@ void run(void*) {
                         float mlen = std::hypot(mdx, mdy);
                         if (mlen > 0.001f) { mdx /= mlen; mdy /= mlen; }
                         go = Vec3{cpos.x + mdx * 3.0f, cpos.y + mdy * 3.0f, cpos.z};
-                        aimSpeed = std::clamp(stickMag,.35f,c.crouched ? .75f : 1.f);
+                        aimSpeed = std::clamp(stickMag,.35f,1.f);
                     }
                     const bool goMoved = (std::fabs(go.x - c.lastAimGo.x) + std::fabs(go.y - c.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const bool aimMoved = (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 0.16f;
+                    const bool aimMoved = (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 0.45f;
                     const bool transition = freshAim || walking != c.lastAimWalking || in.crouchPressed;
                     const auto age=tNow-c.lastAimTaskMs;
                     // Keep tracking every frame without restarting the same animation on bone jitter.
-                    if (transition || goMoved || (aimMoved && age>=100) || age>=3500) {
+                    if (transition || goMoved || (aimMoved && age>=220) || age>=3500) {
                         A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, 0, 0, Ref{});
-                        if (c.crouched && forcePosture && transition)
-                            A::FORCE_PED_MOTION_STATE(c.actor, joaat("motionstate_crouch_walk"), false, 0, false);
                         c.lastAimTaskMs = tNow;
                         c.lastAimGo = go;
                         c.lastAimTarget = aimPos;
@@ -3999,13 +4046,15 @@ void run(void*) {
                 if (in.fire) {
                     fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet);
                 }
-                continue;
+                if (!c.crouched) {
+                    publishDirectPed(false, false, c.walkHeading, 0.0f);
+                    continue;
+                }
             } else if (c.wasAiming) {
                 c.wasAiming = false;
-                c.wasCrouchedMoving = false;
                 c.lastAimLock = {};
                 // A moving guest receives its locomotion task below, without a one-frame stop.
-                if (stickMag<=.08f) {
+                if (stickMag<=.08f && !c.wasMoving) {
                     if (c.crouched && canDuck) A::TASK_DUCK(c.actor, -1);
                     else if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
                 }
@@ -4037,15 +4086,16 @@ void run(void*) {
                         // Straight walk removes navmesh detours; crouched walk holds crouch without repeating FORCE_PED_MOTION_STATE.
                         if (hasGoStraight && !c.crouched) go_straight_to_coord(c.actor,destination,motion->blend,h);
                         else A::TASK_GO_TO_COORD_ANY_MEANS(c.actor,destination,motion->blend,Ref{},false,0,0.f);
-                        if (wantCrouchWalk && forcePosture && !c.wasCrouchedMoving)
+                        if (wantCrouchWalk && forcePosture)
                             A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_walk"),false,0,false);
                         c.walkHeading=h;
                         c.walkBlend=motion->blend;
                         c.walkAt=tNow;
                     }
-                    if (hasDesHeading) A::SET_PED_DESIRED_HEADING(c.actor,motion->heading);
+                    if (hasDesHeading && !c.wasAiming) A::SET_PED_DESIRED_HEADING(c.actor,motion->heading);
                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor,motion->blend);
                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,motion->rate);
+                    publishDirectPed(false, false, motion->heading, wantSprint ? 3.0f : motion->blend);
                     c.wasMoving=true;
                     c.wasCrouchedMoving=wantCrouchWalk;
                     c.wasSprinting=wantSprint;
@@ -4053,6 +4103,7 @@ void run(void*) {
                     c.wasMoving=false;
                     c.wasCrouchedMoving=false;
                     c.wasSprinting=false;
+                    publishDirectPed(false, false, c.walkHeading, 0.0f);
                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,1.f);
                     if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor,1.f);
                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor,0.f);
@@ -4060,6 +4111,8 @@ void run(void*) {
                     else if (hasStand) A::TASK_STAND_STILL(c.actor,200);
                     else if (hasClearTask) A::CLEAR_PED_TASKS(c.actor,false,false);
                 }
+            } else {
+                publishDirectPed(false, false, c.walkHeading, 0.0f);
             }
         }
 
@@ -4069,8 +4122,8 @@ void run(void*) {
         if (menuAvailable && !menu.IsOpen() && hasScreenCoord) {
             shvi::ui::DrawList reticles;
             for (const auto& c : clones) {
-                if (!c.wasAiming || !valid(c.lastAimLock) || !finite(c.reticle) ||
-                    !A::DOES_ENTITY_EXIST(c.lastAimLock)) continue;
+                if (!c.wasAiming || !finite(c.reticle)) continue;
+                if (valid(c.lastAimLock) && !A::DOES_ENTITY_EXIST(c.lastAimLock)) continue;
                 float x=0, y=0;
                 if (A::GET_SCREEN_COORD_FROM_WORLD_COORD(c.reticle,shvi_p2u(&x),shvi_p2u(&y)) &&
                     x>.025f && x<.975f && y>.03f && y<.97f)

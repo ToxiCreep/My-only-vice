@@ -1,6 +1,7 @@
 # GTA VI DUO 0.3.6 — Contexto Comprimido (Handoff para T3 / Avengers)
 
 ## 1. Objetivo y Entorno
+- **Host verificado en laboratorio el 13 de diciembre de 2026.** El launcher y el proceso de Vodka 0.7.1 comparten el identificador `0585b4086b34-20261214002053`. SHA-256 de vodka.exe `BEEED5C182CEB16B501BD7661A7FD0D35A83AB5BC13F46F888CE18E9DFB32D6F`. El registro de Hydrogen corresponde a 0.7.0, identificador `ad61e45734ef-20261212201213`. Ambos cargaron ScriptHookVI y el plugin instrumentado, entraron en partida y crearon P2 con el mismo juego. Son dos pruebas con builds distintas del plugin. Repetir la prueba al cambiar de host. Si cambia el juego, volver a verificar las RVA.
 - **Proyecto:** Mod co-op local/Parsec para **2 jugadores (P1 = Jason, P2 = Lucía)** corriendo como mod nativo independiente sobre **Vodka 0.7.0** (ejecutable host `vodka.exe`, sin modificar el host) y **GTA VI Xbox v1.0.2.1** (`game_scarlett_master.exe`, PE timestamp `1794606036` / `0x6AF...`, base `0x140000000`, `CYBERLEEK`).
 - **Rutas clave en el equipo:**
   - Código `ScriptHookVI.dll` (motor de hooks): `F:\GTA VI fork\shvi-duo-native` → build Release `F:\GTA VI fork\native-shvi-build\Release\ScriptHookVI.dll`
@@ -20,10 +21,14 @@
   - **Pendiente de validar por el usuario en sesión real:** sensaciones con **2 mandos físicos** (Parsec) y confirmar en partida si P1 de copiloto + P2 conductor mantiene estabilidad prolongada.
 
 ## 3. Mapa Técnico de Decompilación (`1794606036`, base `0x140000000`)
-Implementado y verificado con firma de bytes en `shvi-duo-native\src\games\gta6\coop_vehicle_bridge.inl`:
+### Estrategia oficial aprobada (14 dic 2026 — ASTRA / Gemini / Opus / todos los agentes)
+- **Política 1:1 "bisturí" obligatoria:** se **abandona definitivamente** seguir acumulando parches sobre tareas de IA/NPC (`TASK_GO_STRAIGHT_TO_COORD`, `TASK_DUCK`, `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD`, `TASK_JUMP`, `TASK_VEHICLE_TEMP_ACTION`) para controlar a Lucía (P2).
+- Toda nueva funcionalidad en **[T1] (a pie)**, **[T2] (interacciones/prompts)** y **[T3] (HUD/`player_lucia`)** debe implementarse mediante **decompilación quirúrgica y hooks en `ScriptHookVI.dll`** (`shvi-duo-native`) con *spoofing* acotado por hilo (`thread_local`) para lograr paridad 1:1 con P1 y mínimo margen de error, replicando el éxito de `coop_vehicle_bridge.inl`.
+
+### 3.1 Conducción 1:1 (`shvi-duo-native\src\games\gta6\coop_vehicle_bridge.inl` — verificada)
 - **Pipeline de física terrestre:**
   - `ComputeVehCtrl` (`RVA 0x2CD640`) solo corre para ciertos tipos (aeronaves/subclase); los coches usan **`VehPhysicsTick` (`RVA 0x518C6F0`)** (`veh = *(uintptr_t*)(physComp + 8) & ~0xFull`).
-  - Dentro de `0x518C6F0`: llama `IsPlayerPed` (`RVA 0x4E238F0`) en `0x14518C8DB`. La ruta de jugador consulta además `IsPlayerPedAlt` (`RVA 0x4DA28F0`) y `GetPlayerInfo` (`RVA 0x50718C0`, global `RVA 0xAB778D0`).
+  - Dentro de `0x518C6F0`: llama `IsPlayerPed` (`RVA 0x4E238F0`) en `0x14518C8DB`. La ruta de jugador consulta además `IsPlayerPedAlt` (`RVA 0x4DA28F0`) y `GetPlayerControl` (`RVA 0x50718C0`, global `RVA 0xAB778D0`).
   - Patrón probado: `thread_local uint32_t t_spoofDriverEntityId` activo solo dentro de `VehPhysicsTickDetour` hace que el motor trate a P2 como jugador únicamente durante ese tick del vehículo activo.
 - **Sistema de propiedades de control (`ctrlComp` vía `RVA 0x4EC2D10`):**
   - Escritura: `SetVehProp` (`RVA 0x5299A50`, interna `0x5299CA0`), *boxed float* (`RVA 0x4EC2E30`).
@@ -31,19 +36,41 @@ Implementado y verificado con firma de bytes en `shvi-duo-native\src\games\gta6\
   - Lector estructural en física: `0x145047DB0` (lee `GetThrottle` `0x4EC2D60`, `GetBrake` `0x4EC2F00`).
   - **Cola / volcado (`CommitCtrl` `RVA 0x51D7140`):** `SetVehProp` escribe en `ctrlComp+0x60` y solo se vuelca a `ctrlComp+0x20` cuando `0x1451D74F0` devuelve `1` (`(ctrlComp+0xF9) & 1` o entidad despierta). `CommitCtrlDetour` aplica controles con `flags = 0` y fuerza `*(uint8_t*)(ctrlComp + 0xF9) |= 1` en cada frame.
 
-## 4. Problemas / Backlog Pendiente (Priorizado)
-1. **Movilidad y animaciones de Lucía (P2) a pie** *(mayor prioridad de gameplay)*:
-   - [T1, matriz de Hydrogen y candidato de salto nativo](T1-SALTO.md). Base instalada con impulso Z. El candidato sin impulso sigue pendiente de validación en Vodka.
-   - Agacharse (`crouch`) se mueve raro o vuelve a levantarse de golpe al moverse/disparar.
-   - Correr (`L3` / *sprint*) y apuntado con rifle presentan comportamiento/transiciones lentas tipo NPC y disparos ocasionalmente fallidos; falta revisar trepar/escalar obstáculos.
-   - El motor aceptó las 19 tareas de salto de P2. Comparar la transición de locomoción antes de plantear cambios de identidad de jugador.
-2. **Submenús e interacciones nativas del mundo y vehículo:**
-   - Hacer que las acciones contextuales (`Y` / `△` / `E`, cajuela, inventario, opciones del coche: motor, faros, radio, puertas/ventanillas) funcionen in-game para P2 sin overlays intrusivos y sin depender de que P1 sea conductor/cercano.
-3. **Lucía original + HUD/rueda nativa:**
-   - Permitir usar/activar la Lucía de historia (`player_lucia`) cuando aún está oculta en `Z=2500` para desbloquear interacciones de pareja (*tomarse de la mano*, diálogos).
-   - Hacer que el HUD minimalista de P2 aparezca/desvanezca sincronizado con el HUD nativo de P1 (vida/stamina/foco); munición infinita opcional/persistente y eventual rueda de armas nativa.
-4. **Limpieza / Publicación futura:** subir cambios estables a GitHub cuando el gameplay quede pulido (el repo público sigue en el port antiguo de Vodka 0.6.0).
+### 3.2 Control de jugador a pie (`CControl` + `CTaskPlayerOnFoot` + `CTaskJump` — hallazgos 14 dic 2026)
+- **`CControl` singleton y acceso por Ped:**
+  - `GetPlayerControl` (`RVA 0x50718B0` → `jmp 0x50718C0`, **441 llamadas** en el ejecutable) y `0x1083560` (`32 llamadas`) devuelven `CControl*` (`0x14AB778D0`, tamaño `0x38C0`, dummy en `0x14AB7B190`) si el Ped es jugador local, o `nullptr` para NPCs.
+  - Tabla de hashes `INPUT_*` en `.rdata 0x6191250`: cada índice `idx` mapea a un slot de 4 bytes en `CControl + 0x2A60 + idx*4` (`uint16_t actionIdx`, `uint8_t group`):
+    - `INPUT_SPRINT` (`0x8FFC75D6`, idx `0x2C`): `+0x2B10`
+    - `INPUT_JUMP` (`0xD9D0E1C0`, idx `0x2D`): `+0x2B14`
+    - `INPUT_ATTACK` (`0x07CE1E61`, idx `0x2F`): `+0x2B1C`
+    - `INPUT_AIM` (`0xF84FA74F`, idx `0x30`): `+0x2B20`
+    - `INPUT_MOVE_LR` (`0x4D8FB4C1`, idx `0x3D`): `+0x2B54`
+    - `INPUT_MOVE_UD` (`0xFDA83190`, idx `0x3E`): `+0x2B58`
+    - `INPUT_DUCK` (`0xDB096B85`, idx `0x43`): `+0x2B6C`
+    - `INPUT_RELOAD` (`0xE30CD707`, idx `0x55`): `+0x2BB4`
+  - Lectura uniforme: `0x501BDA0([ctrl+0x308], [ctrl+0x2A45], &outPtr, actionIdx, group)` → `0x501BC50` → `0x501BC80` (norm float) / `0x52D2920` (`IsJustPressed`) / `0x52D2970` (`IsPressed`, vía `0x4DB8640`) / `0x07CCB90` (`IsDown`).
+- **Pipeline a pie de P1:**
+  - `CTaskPlayerOnFoot` (`0x0F1B640`, `0x0BC0B90`, llamado desde `0x0F1B74C` y `0x38C5E85`) obtiene `CControl*` vía `0x50718B0` y despacha movimiento/locomoción (`0x0BC1D90` → `0x0BC24B0`/`0x0BC52D0`), combate/apuntado (`0x0BC2D00`, `0x089E730`/`0x089F280`), cobertura/melee (`0x0BC19B0`), vehículos (`0x0BC27C0`) y salto/trepar (`0x0BC11E0` → `0x0BC13F0` → `0x40D8EE0` → `0x40D9EC0` → `0x1B5`).
+  - `0x04D8000` (actualización de entrada en `CPedMotionData`/`CPlayerInfo`, con `[rcx+8] = CPed*`) llama `0x50718B0` y procesa `SPRINT`, `JUMP`, `MOVE_UD`, `MOVE_LR`.
+  - Por qué fallaban 4/20 casos de salto con `0x40D8EE0` sobre NPC: `0x40D95D0` (`0x40D9990`) llama a `IsLocalPlayer` (`0x527F5C0`) y lee el vector de control del jugador `[CPedMotionData+0x1540/+0x1550]` para P1 vs blend NPC `[+0x1318]` + `0x347DD50` para P2; además `CTaskJump` (`0x1B5`) tiene 9 comprobaciones `IsLocalPlayer`/`IsPlayerPed` (`0x2FDB34D`, `0x2FDB387`, `0x2FDC25E`, `0x2FDF788`, `0x2FDFE01`, `0x2FE0D43`, `0x2FE1D25`, `0x2FE317D`, `0x2FE60C3`).
 
-## 5. Reglas de Trabajo para Colaborar Entre Modelos
-- Mantener **Vodka original intacto**; validar primero en el laboratorio aislado (`duo-lab-test-stage`) y con `ctest` antes de copiar a `F:\GTA VI\DUO Mods` (actualizando hashes en `duo-version.json`).
-- Usar el patrón **bisturí / `dumpbin` sobre `game_scarlett_master.exe` (1794606036)** antes de agregar parches ciegos en `story_probe.cpp`: ubicar la RVA exacta del check de jugador/IA y hookear/aislar solo cuando P2 esté actuando.
+## 4. Problemas / Backlog Pendiente (Priorizado — Todo con Estrategia 1:1)
+1. **[T1] Puente nativo 1:1 de locomoción y combate de Lucía (P2) a pie — COMPLETADO Y PROMOVIDO (14 dic 2026):**
+   - Implementado `VI_COOP_PED_CONTROL` (`probe/coop_ped_view.h` + `probe/coop_ped_bridge.inl` en `shvi-duo-native`, sincronizado en `native/build.py` y `patches/scripthook-vi-coop.patch`) con `g_p2ControlBuf` (`0x38C0`) y 3 hooks quirúrgicos: `IsLocalPlayer` (`0x527F5C0`), `CPedIntelligence::ProcessTasks` (`0x2DB5BC0`) y `PedInputUpdate` (`0x04D8000`), compartiendo `GetPlayerControl` (`0x50718C0 -> &g_p2ControlBuf`) vía `coop_spoof` sin spoofear `IsPlayerPed`/`IsPlayerPedAlt` a pie (evitando dereferencias nulas de `CPlayerInfo` `0x4DA6540` en `0x0E23DD8`).
+   - Verificado en Vodka 0.7.1 aislado (`combined_jump_shvi.log`, 30/30 casos sin crash): **14/15 en matriz original** (100% reposo, caminata 400–1220 ms, agachado estático/móvil, apuntado y pendiente opuesta 4/4 con `+0.24..+0.32 m` a `6.08 m/s`; 23/26 saltos no-ragdoll aprobados), crouch estable al caminar/apuntar/disparar (`seq=20`), sprint L3 toggle (`seq=21`), free-aim derecho (`probe/duo_aim.inl`), retícula minimalista en lock y libre, cadencia rifle/pistola (`105 ms`/`210 ms`) y recarga `1350 ms`.
+   - Promovido a `F:\GTA VI\DUO Mods` (`Check-DUO.ps1` `EXIT=0`, `ctest` **4/4 Passed**). Ver [T1-SALTO.md](T1-SALTO.md).
+2. **[T2] Submenús e interacciones nativas del mundo y vehículo (sin overlay) *(en curso)*:**
+   - Prompts 3D nativos (`_UI_PROMPT_*`) reemplazando los rectángulos ImGui en `guest_prompt.inl`.
+   - Hook acotado de foco (`PLAYER_PED_ID` `0x5172940` / `GET_PLAYER_PED` `0x04B02E0` solo durante ejecución de scripts cuando P2 mantiene menú de coche o cajuela) para menú de vehículo por asiento real (motor, faros, radio, puertas/ventanillas) y cajuela/inventario independientes de la posición de P1.
+   - Revisar excepción de primera oportunidad observada en `GET_SCENARIO_POINTS_IN_AREA` (`0x445F170` / `0x44833D4`) desde `guest_context.inl`.
+3. **[T3] HUD sincronizado 1:1, munición y Lucía original (`player_lucia`):**
+   - Sincronizar fade del HUD minimalista de P2 leyendo el estado real del HUD nativo de P1 en memoria (`0x1474FC260` / lectores verificados).
+   - Toggle de munición de P2 en menú F9 (`Infinita` / `Persistente`, después de los ítems 0..2 requeridos por `coop_regression.cpp`).
+   - Investigación/activación segura de `player_lucia` (`Z=2500`) para interacciones de pareja (*tomarse de la mano*).
+4. **[T4] Publicación y empaquetado final en `ToxiCreep/My-only-vice`:** mantener `patches/scripthook-vi-coop.patch`, `native/build.py`, `F:\GTA VI\DUO Mods` (`Check-DUO.ps1`) y commits limpios sincronizados.
+
+## 5. Reglas de Trabajo para Colaborar Entre Modelos (ASTRA, Gemini, Opus)
+- **No volver a parchear la capa de IA** (`TASK_GO_STRAIGHT_TO_COORD`, `TASK_DUCK`, `0xE7`, `TASK_JUMP`, `TASK_VEHICLE_TEMP_ACTION`) como solución principal; ir directo a decompilación quirúrgica y hooks 1:1 en `shvi-duo-native` (`game_scarlett_master.exe` `1794606036`).
+- **No gastar recursos re-probando conducción** salvo que un cambio toque `coop_vehicle_bridge.inl` (ya está verificada).
+- **Solo 1 instancia de `vodka.exe` a la vez**; mantener `F:\GTA VI\Vodka` y partidas reales intactas; validar siempre con `cmake --build` + `ctest` (4/4 Passed) + laboratorio aislado (`duo-lab-test-stage`) antes de promover a `F:\GTA VI\DUO Mods` (`duo-version.json` + `Check-DUO.ps1`).
+- **Propiedad exclusiva por archivos** cuando trabajen varios agentes y commits limpios sin binarios ni logs en `F:\GTA VI\My only vice\My-only-vice`.

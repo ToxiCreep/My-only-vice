@@ -60,9 +60,11 @@ Las notas que siguen describen la base 0.3.6. El candidato T1 retira el impulso 
 - **Munición infinita de P2:** `SET_PED_INFINITE_AMMO_CLIP(c.actor, true)` en `story_probe.cpp`, eliminación del descuento en `guest.spend` / bloqueo en `0` dentro de `fire_clone_weapon`, recarga completa del cargador en `reload_guest` y etiqueta `"   INF"` en `duo_hud.inl`.
 - **Avisos de entorno y prompts nativos:** `shvi::hud_help_show` (`shvi-duo-native/src/games/gta6/vi_hud.h`) únicamente expone la caja de ayuda superior izquierda (`HUD message type 4`). Sin embargo, `1794606036.json` y `game_scarlett_master.exe` implementan natives `_UI_PROMPT_*` (`_UI_PROMPT_REGISTER_BEGIN` `0x44FBAD0`, `_UI_PROMPT_CONTEXT_SET_POINT` `0x450AD80`, `_UI_PROMPT_CONTEXT_SET_RADIUS` `0x450ADE0`, `_UI_PROMPT_SET_CONTROL_ACTION` `0x450B7C0`, `_0xD1E3705136AD7FE8`) pendientes de validar visualmente en laboratorio. `script.rpf` usa cabecera `RPF9` (`9FPR`) cifrada y sus interactuables leen `Player 0`.
 
-### 6. Capa de jugador único en `game_scarlett_master.exe` (análisis para "bisturí")
-- `0x1404B0330` devuelve el puntero único `[0x14AB56E38]` (Jason) y `0x14527F5C0` (`IsLocalPlayer`) compara `ped == [0x14A02DFD0]` en más de 40 sitios (incluido `FORCE_PED_MOTION_STATE` en `0x140395034`).
-- `CControl` vive como singleton global en `0x14AB77B90` (accedido por hash vía `0x140B1B050`, lectura de movimiento en `0x1436D5CE0` y tabla en `0x146191250`).
+### 6. Capa de jugador único y pipeline 1:1 en `game_scarlett_master.exe` (decisión arquitectónica 14 dic 2026)
+- **Cambio de arquitectura aprobado:** se abandona seguir parcheando tareas de IA (`TASK_GO_STRAIGHT_TO_COORD`, `TASK_DUCK`, `TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD`, `TASK_JUMP`) para P2. Todo T1/T2/T3 pasa a **decompilación quirúrgica + hooks 1:1 en `ScriptHookVI.dll`** (misma arquitectura que `coop_vehicle_bridge.inl`).
+- `0x1404B0330` devuelve el puntero único `[0x14AB56E38]` (Jason) y `0x14527F5C0` (`IsLocalPlayer`) compara `ped == [0x14A02DFD0]` en más de 40 sitios (incluido `FORCE_PED_MOTION_STATE`, `0x40D95D0` y `CTaskJump` `0x1B5`).
+- `CControl` vive como singleton global en `0x14AB778D0` (tamaño `0x38C0`, dummy en `0x14AB7B190`; mapa de hashes en `+0x2C0` = `0x14AB77B90` vía `0x140B1B050`, tabla `INPUT_*` en `.rdata 0x6191250`, tabla de `ioValue` en `[ctrl+0x308]`, flag activo en `[ctrl+0x2A45]`, slots fijos `uint16 idx + uint8 group` en `ctrl + 0x2A60 + idx*4`).
+- `GetPlayerControl` (`0x50718B0` → `jmp 0x50718C0`, 441 llamadas) es el punto único donde `CTaskPlayerOnFoot` (`0x0F1B640`/`0x0BC0B90`), `0x04D8000` (movimiento/sprint/salto), `0x089E730`/`0x089F280` (aim/attack) y `CTaskJump` (`0x1B5`, vía `0x1083560`) leen el mando del jugador.
 
 ---
 
@@ -74,8 +76,8 @@ El historial identifica la última ejecución como `gemini-pro-orchestrator`. No
 - En `0x50A8B0` se prepara un objeto de 0x58 bytes, con vtable `0x61A50E0`, y se entrega a `0x50AD60`. Falta verificar el contrato de texto y la visibilidad para P2 antes de vincularlo a los prompts. `0x50B0B5` escribe el campo +0xBD0 durante la inicialización y no prueba que sea un lector de texto.
 - El wrapper HUD `0x44C27D0` carga un float y llama a `0x44EF330`. No se verificó que lea la opacidad del HUD. No usarlo como getter.
 
-## Pendientes / Trabajo futuro
-1. **Validar en vivo con mando real y Parsec** esta 0.3.6 (salto con `TASK_JUMP` sin `TASK_CLIMB` interfiriendo, sprint L3 hasta `5.90 m/s`, agachado continuo, apuntado agachado y munición infinita).
-2. **Probar `_UI_PROMPT_*` en laboratorio** para comprobar si dibujan avisos flotantes nativos por pulsación de P2 sin necesidad de descifrar `script.rpf`.
-3. **Bisturí de calidad ("mini Ruta B"):** evaluar si conviene hookear un bloque acotado (p. ej. locomoción/conducción) tras estabilizar lo actual.
-4. **Submenú nativo del coche e interactuables del mapa cuando los usa P2** (`script.rpf` / `Player 0`), **HUD 1:1** y **Lucía original en historia**.
+## Pendientes / Trabajo futuro (Estrategia 1:1 activa)
+1. **[T1] Puente 1:1 de control a pie (`coop_ped_bridge.inl` en `shvi-duo-native`):** `CControl` virtual para P2 + *spoofing* por hilo en el pipeline nativo (`CTaskPlayerOnFoot` / `CPedMotionData` / `CTaskJump` `0x1B5`) para lograr caminata 360°, sprint L3, crouch estable al moverse/apuntar/disparar, salto/trepar/vault y combate 1:1 sin parches de IA.
+2. **[T2] Interacciones nativas y `_UI_PROMPT_*`:** prompts flotantes 3D nativos + foco acotado de script para menú de vehículo por asiento real y cajuela/inventario de P2 independientes de P1.
+3. **[T3] HUD sincronizado 1:1 + munición + `player_lucia`:** leer estado real del HUD de P1 en memoria, toggle de munición en F9 y activación segura de `player_lucia`.
+4. **Conducción ya validada:** no re-invertir pruebas en conducción salvo cambios directos en `coop_vehicle_bridge.inl`.

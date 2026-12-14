@@ -1,5 +1,10 @@
 // Direct 1:1 co-op vehicle control bridge for GTA VI (Scarlett 1794606036).
 // Included inside anonymous namespace in gta6_profile.cpp after CoopCameraBridge.
+namespace coop_spoof {
+inline thread_local const void* t_spoofPedPtr = nullptr;
+inline thread_local void* t_spoofControlPtr = nullptr;
+} // namespace coop_spoof
+
 namespace coop_vehicle {
 
 constexpr std::uintptr_t kComputeVehCtrlRva   = 0x2CD640;
@@ -257,6 +262,9 @@ std::uint8_t IsPlayerPedAltDetour(std::uint32_t entityId) {
 void* GetPlayerInfoDetour(void* ped, std::uint8_t checkAlive) {
     if (t_spoofDriverEntityId && ped && imageBase && SehMatchEntityId(ped, t_spoofDriverEntityId)) {
         return reinterpret_cast<void*>(imageBase + kPlayerInfoRva);
+    }
+    if (coop_spoof::t_spoofPedPtr && ped == coop_spoof::t_spoofPedPtr && coop_spoof::t_spoofControlPtr) {
+        return coop_spoof::t_spoofControlPtr;
     }
     return originalGetPlayerInfo(ped, checkAlive);
 }

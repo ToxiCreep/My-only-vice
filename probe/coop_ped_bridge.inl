@@ -1,0 +1,517 @@
+// Direct 1:1 co-op on-foot ped control bridge for GTA VI (Scarlett 1794606036).
+// Included inside anonymous namespace in gta6_profile.cpp after coop_vehicle_bridge.inl.
+// Shares IsPlayerPed / IsPlayerPedAlt / GetPlayerInfo detours with coop_vehicle via coop_spoof.
+namespace coop_ped {
+
+constexpr std::uintptr_t kIsLocalPlayerRva      = 0x527F5C0;
+constexpr std::uintptr_t kLocalPlayerTableRva   = 0x98C15A0;
+constexpr std::uintptr_t kLocalPlayerPtrRva     = 0xA02DFD0;
+constexpr std::uintptr_t kPlayerPedGlobalRva    = 0xAB56E38;
+constexpr std::uintptr_t kProcessTasksRva       = 0x2DB5BC0;
+constexpr std::uintptr_t kPedInputUpdateRva     = 0x04D8000;
+constexpr std::uintptr_t kGetPedMotionDataRva   = 0x4D9F7C0;
+constexpr std::uintptr_t kGetJumpCompRva        = 0x05295A0;
+constexpr std::uintptr_t kGetJumpVariantRva     = 0x52DD5F0;
+constexpr std::uintptr_t kRequestJumpRva        = 0x40D8EE0;
+constexpr std::uintptr_t kCheckJumpOrClimbRva   = 0x0BC11E0;
+
+constexpr std::uint64_t kMaxStaleMs = 350ull;
+constexpr std::size_t kControlSize = 0x38C0;
+constexpr std::size_t kActionEntrySize = 0x160;
+constexpr std::size_t kHistoryEntrySize = 0x30;
+constexpr std::size_t kNumVirtualActions = 16;
+
+// Verified CControl fixed action slot offsets in build 1794606036 (base +0x2A50 + idx*4)
+constexpr std::size_t kSlotSprint      = 0x2B10; // idx 48 INPUT_SPRINT
+constexpr std::size_t kSlotJump        = 0x2B14; // idx 49 INPUT_JUMP
+constexpr std::size_t kSlotAttack      = 0x2B1C; // idx 51 INPUT_ATTACK
+constexpr std::size_t kSlotAim         = 0x2B20; // idx 52 INPUT_AIM
+constexpr std::size_t kSlotMoveLR      = 0x2B54; // idx 65 INPUT_MOVE_LR
+constexpr std::size_t kSlotMoveUD      = 0x2B58; // idx 66 INPUT_MOVE_UD
+constexpr std::size_t kSlotDuck        = 0x2B6C; // idx 71 INPUT_DUCK
+constexpr std::size_t kSlotReload      = 0x2BB4; // idx 89 INPUT_RELOAD
+constexpr std::size_t kSlotAccurateAim = 0x2BCC; // idx 95 INPUT_ACCURATE_AIM
+
+enum VirtualActionIdx : std::uint16_t {
+    kActSprint = 1,
+    kActJump = 2,
+    kActAttack = 3,
+    kActAim = 4,
+    kActMoveLR = 5,
+    kActMoveUD = 6,
+    kActDuck = 7,
+    kActReload = 8,
+    kActAccurateAim = 9,
+};
+
+struct alignas(16) VirtualActionEntry {
+    std::uint8_t bytes[kActionEntrySize];
+};
+
+struct alignas(16) VirtualHistoryEntry {
+    std::uint8_t bytes[kHistoryEntrySize];
+};
+
+// Layout initialized by 0x0BC11E0 in build 1794606036.
+struct alignas(16) NativeJumpArgs {
+    std::uint8_t target[24]{};
+    std::uint32_t variant{};
+    std::uint32_t reserved{};
+    std::uint32_t bits{};
+    std::uint32_t padding{};
+    float scalar = -1.0f;
+    std::uint32_t tail{};
+    const void* extra{};
+};
+static_assert(offsetof(NativeJumpArgs, variant) == 0x18 &&
+              offsetof(NativeJumpArgs, scalar) == 0x28 &&
+              offsetof(NativeJumpArgs, extra) == 0x30 &&
+              sizeof(NativeJumpArgs) == 0x40);
+
+using EntityResolveFn      = void* (*)(const std::uint64_t* ref);
+using IsLocalPlayerFn      = std::uint8_t (*)(void* ped, std::uint8_t a2, std::uint8_t a3, std::uint8_t a4);
+using ProcessTasksFn       = std::uint8_t (*)(void* pedIntel, std::uint8_t flag);
+using PedInputUpdateFn     = void (*)(void* inputComp);
+using GetPedMotionDataFn   = std::uint8_t* (*)(std::uint32_t entityId);
+using GetJumpCompFn        = std::uint8_t* (*)(std::uint32_t entityId);
+using GetJumpVariantFn     = std::uint8_t (*)(std::uint32_t entityId, int a2);
+using RequestJumpFn        = std::uint8_t (*)(void* jumpCompPlus10, NativeJumpArgs* args, std::uint32_t* flags);
+using CheckJumpOrClimbFn   = std::uint8_t (*)(void* ped, std::uint8_t variantBool);
+
+inline std::uintptr_t imageBase = 0;
+inline EntityResolveFn entityResolveFn = nullptr;
+inline IsLocalPlayerFn originalIsLocalPlayer = nullptr;
+inline ProcessTasksFn originalProcessTasks = nullptr;
+inline PedInputUpdateFn originalPedInputUpdate = nullptr;
+inline GetPedMotionDataFn getPedMotionData = nullptr;
+inline GetJumpCompFn getJumpComp = nullptr;
+inline GetJumpVariantFn getJumpVariant = nullptr;
+inline RequestJumpFn requestJump = nullptr;
+inline CheckJumpOrClimbFn checkJumpOrClimb = nullptr;
+
+inline SRWLOCK stateLock = SRWLOCK_INIT;
+inline void* activePedPtr = nullptr;
+inline std::uint32_t activePedId = 0;
+inline CoopPedControl activeCtrl{};
+inline std::uint64_t lastPublishMs = 0;
+inline std::atomic<void*> activePedFast{nullptr};
+inline std::atomic<bool> observedProcessTasks{false};
+inline std::atomic<bool> observedJumpDispatch{false};
+inline bool hooksInstalled = false;
+
+inline alignas(16) std::uint8_t g_p2ControlBuf[kControlSize]{};
+inline VirtualActionEntry g_p2Entries[kNumVirtualActions]{};
+inline VirtualHistoryEntry g_p2History[kNumVirtualActions]{};
+inline bool g_p2ControlReady = false;
+
+struct PedSpoofGuard {
+    const void* prevPtr;
+    void* prevCtrl;
+    PedSpoofGuard(const void* ptr, void* ctrl)
+        : prevPtr(coop_spoof::t_spoofPedPtr),
+          prevCtrl(coop_spoof::t_spoofControlPtr) {
+        coop_spoof::t_spoofPedPtr = ptr;
+        coop_spoof::t_spoofControlPtr = ctrl;
+    }
+    ~PedSpoofGuard() {
+        coop_spoof::t_spoofPedPtr = prevPtr;
+        coop_spoof::t_spoofControlPtr = prevCtrl;
+    }
+};
+
+inline float ClampAxis(float v, float lo, float hi) {
+    if (!std::isfinite(v)) return 0.0f;
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline void InitVirtualAction(std::size_t slotOffset, std::uint16_t idx) {
+    *reinterpret_cast<std::uint16_t*>(g_p2ControlBuf + slotOffset) = idx;
+    *(g_p2ControlBuf + slotOffset + 2) = 1u; // group = 1 (matches activeGroup at +0x2A45)
+
+    auto& entry = g_p2Entries[idx].bytes;
+    std::memset(entry, 0, sizeof(entry));
+    entry[0x158] = 2u; // valid bit checked by 0x501BC50
+
+    std::uint8_t* io = entry + 0xD0;
+    *reinterpret_cast<std::uint32_t*>(io + 0x04) = 1u; // historyCount = 1
+    *reinterpret_cast<void**>(io + 0x08) = &g_p2History[idx];
+    *reinterpret_cast<float*>(io + 0x40) = 1.0f;       // scale
+    *(io + 0x45) = 1u;                                 // enabled
+    *(io + 0x46) = 0u;                                 // disabled = false
+    *reinterpret_cast<std::uint32_t*>(io + 0x48) = 0u; // flags
+}
+
+inline void EnsureP2ControlReady() {
+    if (g_p2ControlReady) return;
+    std::memset(g_p2ControlBuf, 0, sizeof(g_p2ControlBuf));
+    std::memset(g_p2Entries, 0, sizeof(g_p2Entries));
+    std::memset(g_p2History, 0, sizeof(g_p2History));
+
+    *reinterpret_cast<void**>(g_p2ControlBuf + 0x308) = g_p2Entries;
+    g_p2ControlBuf[0x2A45] = 1u; // activeGroup = 1
+
+    InitVirtualAction(kSlotSprint, kActSprint);
+    InitVirtualAction(kSlotJump, kActJump);
+    InitVirtualAction(kSlotAttack, kActAttack);
+    InitVirtualAction(kSlotAim, kActAim);
+    InitVirtualAction(kSlotMoveLR, kActMoveLR);
+    InitVirtualAction(kSlotMoveUD, kActMoveUD);
+    InitVirtualAction(kSlotDuck, kActDuck);
+    InitVirtualAction(kSlotReload, kActReload);
+    InitVirtualAction(kSlotAccurateAim, kActAccurateAim);
+
+    g_p2ControlReady = true;
+}
+
+inline void SetVirtualActionValue(std::uint16_t idx, float value, bool forceRisingEdge = false) {
+    auto* h = g_p2History[idx].bytes;
+    float cur = *reinterpret_cast<float*>(h + 0x04);
+    if (forceRisingEdge) {
+        *reinterpret_cast<float*>(h + 0x0C) = 0.0f;
+        *reinterpret_cast<float*>(h + 0x04) = value;
+    } else {
+        *reinterpret_cast<float*>(h + 0x0C) = cur;
+        *reinterpret_cast<float*>(h + 0x04) = value;
+    }
+}
+
+inline void ResetVirtualActions() {
+    if (!g_p2ControlReady) return;
+    for (std::size_t i = 1; i < kNumVirtualActions; ++i) {
+        std::memset(g_p2History[i].bytes, 0, kHistoryEntrySize);
+    }
+}
+
+inline void ClearActiveLocked() {
+    activePedPtr = nullptr;
+    activePedId = 0;
+    activeCtrl = {};
+    lastPublishMs = 0;
+    activePedFast.store(nullptr, std::memory_order_release);
+    ResetVirtualActions();
+}
+
+inline void ClearActive() {
+    AcquireSRWLockExclusive(&stateLock);
+    ClearActiveLocked();
+    ReleaseSRWLockExclusive(&stateLock);
+}
+
+inline void* SehResolveEntity(EntityResolveFn fn, const std::uint64_t* ref) {
+    __try {
+        return fn ? fn(ref) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+inline bool SehReadEntityId(const void* ped, std::uint32_t* outId) {
+    __try {
+        if (!ped || !outId) return false;
+        *outId = *reinterpret_cast<const std::uint32_t*>(static_cast<const std::byte*>(ped) + 0x9C);
+        return *outId != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline void* SehReadPedFromIntel(const void* pedIntel) {
+    __try {
+        if (!pedIntel) return nullptr;
+        const auto raw = *reinterpret_cast<const std::uintptr_t*>(static_cast<const std::byte*>(pedIntel) + 8);
+        return reinterpret_cast<void*>(raw & ~static_cast<std::uintptr_t>(0xFull));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+inline void* SehReadPedFromInputComp(const void* inputComp) {
+    __try {
+        if (!inputComp) return nullptr;
+        return *reinterpret_cast<void* const*>(static_cast<const std::byte*>(inputComp) + 8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+inline void* SehReadGlobalPtr(std::uintptr_t addr) {
+    __try {
+        return *reinterpret_cast<void* const*>(addr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+inline std::uint8_t SehReadByte(std::uintptr_t addr) {
+    __try {
+        return *reinterpret_cast<const std::uint8_t*>(addr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+inline void SehWriteDesiredHeadingForJump(std::uint32_t entityId, float headingRad) {
+    __try {
+        if (!getPedMotionData || !std::isfinite(headingRad)) return;
+        std::uint8_t* md = getPedMotionData(entityId);
+        if (!md) return;
+        *reinterpret_cast<float*>(md + 0x1550) = headingRad;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+inline bool SehDispatchNativeJump(void* ped, std::uint32_t entityId, bool moving, bool allowClimb) {
+    __try {
+        std::uint8_t variantBool = getJumpVariant ? getJumpVariant(entityId, 0) : 0u;
+        if (allowClimb && checkJumpOrClimb) {
+            if (checkJumpOrClimb(ped, variantBool) != 0) {
+                return true;
+            }
+        }
+        if (!getJumpComp || !requestJump) return false;
+        std::uint8_t* comp = getJumpComp(entityId);
+        if (!comp || *reinterpret_cast<void* const*>(comp) != ped ||
+            *reinterpret_cast<void* const*>(comp + 0x460) != ped) {
+            return false;
+        }
+        NativeJumpArgs args{};
+        if (variantBool) args.variant = 0x21u;
+        std::uint32_t jumpFlags = moving ? 0x10100u : 0x10180u;
+        return requestJump(comp + 0x10, &args, &jumpFlags) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool ResolveActivePed(void* ped, std::uint32_t* outId) {
+    if (!ped || ped != activePedFast.load(std::memory_order_acquire)) return false;
+    bool stale = false;
+    std::uint32_t id = 0;
+    AcquireSRWLockShared(&stateLock);
+    if (activePedPtr == ped) {
+        const std::uint64_t nowMs = GetTickCount64();
+        if (nowMs >= lastPublishMs && (nowMs - lastPublishMs) > kMaxStaleMs) {
+            stale = true;
+        } else {
+            id = activePedId;
+        }
+    }
+    ReleaseSRWLockShared(&stateLock);
+    if (stale) {
+        AcquireSRWLockExclusive(&stateLock);
+        if (activePedPtr == ped) {
+            const std::uint64_t nowMs = GetTickCount64();
+            if (nowMs >= lastPublishMs && (nowMs - lastPublishMs) > kMaxStaleMs) {
+                ClearActiveLocked();
+            }
+        }
+        ReleaseSRWLockExclusive(&stateLock);
+        return false;
+    }
+    if (!id) return false;
+    if (outId) *outId = id;
+    return true;
+}
+
+std::uint8_t IsLocalPlayerDetour(void* ped, std::uint8_t a2, std::uint8_t a3, std::uint8_t a4) {
+    if (coop_spoof::t_spoofPedPtr && ped == coop_spoof::t_spoofPedPtr && imageBase) {
+        const std::size_t idx = static_cast<std::size_t>(a2)
+                              + static_cast<std::size_t>(a3) * 2u
+                              + static_cast<std::size_t>(a4) * 8u + 4u;
+        return SehReadByte(imageBase + kLocalPlayerTableRva + idx);
+    }
+    return originalIsLocalPlayer(ped, a2, a3, a4);
+}
+
+void PedInputUpdateDetour(void* inputComp) {
+    void* ped = SehReadPedFromInputComp(inputComp);
+    std::uint32_t pedId = 0;
+    if (ResolveActivePed(ped, &pedId)) {
+        PedSpoofGuard guard(ped, g_p2ControlBuf);
+        originalPedInputUpdate(inputComp);
+        return;
+    }
+    originalPedInputUpdate(inputComp);
+}
+
+std::uint8_t ProcessTasksDetour(void* pedIntel, std::uint8_t flag) {
+    void* ped = SehReadPedFromIntel(pedIntel);
+    std::uint32_t pedId = 0;
+    if (ResolveActivePed(ped, &pedId)) {
+        if (!observedProcessTasks.exchange(true, std::memory_order_relaxed)) {
+            SHVI_LOG("coop ped: direct 1:1 ped task spoofing active (ped=%p id=%u)", ped, pedId);
+        }
+        PedSpoofGuard guard(ped, g_p2ControlBuf);
+        return originalProcessTasks(pedIntel, flag);
+    }
+    return originalProcessTasks(pedIntel, flag);
+}
+
+std::int32_t Publish(const CoopPedControl* input) {
+    if (!hooksInstalled || !input || !input->enabled || (!input->pedLo && !input->pedHi)) {
+        ClearActive();
+        return kCoopPedUnbound;
+    }
+    if (!entityResolveFn || !imageBase) {
+        ClearActive();
+        return kCoopPedUnbound;
+    }
+
+    const std::uint64_t ref[2]{input->pedLo, input->pedHi};
+    void* ped = SehResolveEntity(entityResolveFn, ref);
+    if (!ped) {
+        ClearActive();
+        return kCoopPedUnbound;
+    }
+
+    // Never spoof P1 under any circumstance.
+    void* realLocalPlayer = SehReadGlobalPtr(imageBase + kLocalPlayerPtrRva);
+    void* realPlayerPed = SehReadGlobalPtr(imageBase + kPlayerPedGlobalRva);
+    if (ped == realLocalPlayer || ped == realPlayerPed) {
+        ClearActive();
+        return kCoopPedUnbound;
+    }
+
+    std::uint32_t entityId = 0;
+    if (!SehReadEntityId(ped, &entityId)) {
+        ClearActive();
+        return kCoopPedUnbound;
+    }
+
+    CoopPedControl clean = *input;
+    clean.moveLR = ClampAxis(clean.moveLR, -1.0f, 1.0f);
+    clean.moveUD = ClampAxis(clean.moveUD, -1.0f, 1.0f);
+    clean.desiredHeading = std::isfinite(clean.desiredHeading) ? clean.desiredHeading : 0.0f;
+    clean.desiredBlend = ClampAxis(clean.desiredBlend, 0.0f, 3.0f);
+    clean.enabled = 1u;
+
+    AcquireSRWLockExclusive(&stateLock);
+    EnsureP2ControlReady();
+    SetVirtualActionValue(kActSprint, (clean.flags & kCoopPedFlagSprint) ? 1.0f : 0.0f);
+    SetVirtualActionValue(kActJump, ((clean.flags & kCoopPedFlagJump) || clean.jumpPulse) ? 1.0f : 0.0f,
+                          clean.jumpPulse != 0);
+    SetVirtualActionValue(kActAttack, (clean.flags & kCoopPedFlagFire) ? 1.0f : 0.0f);
+    SetVirtualActionValue(kActAim, (clean.flags & kCoopPedFlagAim) ? 1.0f : 0.0f);
+    SetVirtualActionValue(kActAccurateAim, (clean.flags & kCoopPedFlagAim) ? 1.0f : 0.0f);
+    SetVirtualActionValue(kActMoveLR, clean.moveLR);
+    SetVirtualActionValue(kActMoveUD, clean.moveUD);
+    SetVirtualActionValue(kActDuck, (clean.flags & kCoopPedFlagCrouch) ? 1.0f : 0.0f);
+    SetVirtualActionValue(kActReload, (clean.flags & kCoopPedFlagReload) ? 1.0f : 0.0f);
+
+    activePedPtr = ped;
+    activePedId = entityId;
+    activeCtrl = clean;
+    lastPublishMs = GetTickCount64();
+    activePedFast.store(ped, std::memory_order_release);
+    ReleaseSRWLockExclusive(&stateLock);
+
+    std::int32_t result = kCoopPedApplied;
+
+    if (clean.jumpPulse) {
+        PedSpoofGuard pguard(ped, g_p2ControlBuf);
+        const bool moving = (clean.flags & kCoopPedFlagMoving) != 0;
+        const bool allowClimb = (clean.flags & kCoopPedFlagAllowClimb) != 0;
+        if (moving) {
+            SehWriteDesiredHeadingForJump(entityId, clean.desiredHeading);
+        }
+        if (SehDispatchNativeJump(ped, entityId, moving, allowClimb)) {
+            result |= kCoopPedJumpAccepted;
+            if (!observedJumpDispatch.exchange(true, std::memory_order_relaxed)) {
+                SHVI_LOG("coop ped: direct 1:1 native jump/climb dispatched (ped=%p id=%u moving=%d climb=%d)",
+                         ped, entityId, moving ? 1 : 0, allowClimb ? 1 : 0);
+            }
+        }
+    }
+
+    return result;
+}
+
+void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResolveFn resolveFn) {
+    constexpr std::uint8_t isLocalPrefix[]{0x48, 0x39, 0x0D, 0x09, 0xEA, 0xDA,
+                                           0x04, 0x74, 0x03, 0x31, 0xC0, 0xC3};
+    constexpr std::uint8_t procTasksPrefix[]{0x41, 0x57, 0x41, 0x56, 0x56, 0x57,
+                                             0x55, 0x53, 0x48, 0x83, 0xEC, 0x38};
+    constexpr std::uint8_t pedInputPrefix[]{0x41, 0x56, 0x56, 0x57, 0x55, 0x53,
+                                            0x48, 0x83, 0xEC, 0x50, 0xC5, 0xF8};
+    constexpr std::uint8_t getMotionDataPrefix[]{0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E,
+                                                 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00};
+    constexpr std::uint8_t getJumpCompPrefix[]{0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17,
+                                               0x62, 0x87, 0x04, 0x48, 0x8D, 0x88};
+    constexpr std::uint8_t getJumpVarPrefix[]{0x53, 0x48, 0x83, 0xEC, 0x20, 0x89,
+                                              0xD3, 0x31, 0xD2, 0x41, 0xB8, 0xFF};
+    constexpr std::uint8_t requestJumpPrefix[]{0x56, 0x57, 0x53, 0x48, 0x81, 0xEC,
+                                               0xF0, 0x01, 0x00, 0x00, 0x48, 0x89};
+    constexpr std::uint8_t checkJumpPrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x78,
+                                             0x31, 0xC0, 0x84, 0xD2, 0xBA, 0x21};
+
+    const auto matches = [base, size](std::uintptr_t rva, const auto& bytes) {
+        if (rva + sizeof(bytes) > size) return false;
+        return std::memcmp(reinterpret_cast<const void*>(base + rva), bytes, sizeof(bytes)) == 0;
+    };
+
+    if (size < kPlayerPedGlobalRva + 8 ||
+        !matches(kIsLocalPlayerRva, isLocalPrefix) ||
+        !matches(kProcessTasksRva, procTasksPrefix) ||
+        !matches(kPedInputUpdateRva, pedInputPrefix) ||
+        !matches(kGetPedMotionDataRva, getMotionDataPrefix) ||
+        !matches(kGetJumpCompRva, getJumpCompPrefix) ||
+        !matches(kGetJumpVariantRva, getJumpVarPrefix) ||
+        !matches(kRequestJumpRva, requestJumpPrefix) ||
+        !matches(kCheckJumpOrClimbRva, checkJumpPrefix)) {
+        SHVI_LOG("coop ped: engine signature mismatch");
+        return;
+    }
+
+    imageBase = base;
+    entityResolveFn = resolveFn;
+    getPedMotionData = reinterpret_cast<GetPedMotionDataFn>(base + kGetPedMotionDataRva);
+    getJumpComp = reinterpret_cast<GetJumpCompFn>(base + kGetJumpCompRva);
+    getJumpVariant = reinterpret_cast<GetJumpVariantFn>(base + kGetJumpVariantRva);
+    requestJump = reinterpret_cast<RequestJumpFn>(base + kRequestJumpRva);
+    checkJumpOrClimb = reinterpret_cast<CheckJumpOrClimbFn>(base + kCheckJumpOrClimbRva);
+
+    const auto createHook = [base](std::uintptr_t rva, auto detour, auto& original) {
+        void* trampoline = nullptr;
+        const auto result = MH_CreateHook(reinterpret_cast<void*>(base + rva),
+                                          reinterpret_cast<void*>(detour), &trampoline);
+        original = reinterpret_cast<decltype(detour)>(trampoline);
+        if (result != MH_OK) {
+            SHVI_LOG("coop ped: could not hook RVA %llX (%s)",
+                     static_cast<unsigned long long>(rva), MH_StatusToString(result));
+        }
+        return result;
+    };
+
+    auto status = createHook(kIsLocalPlayerRva, &IsLocalPlayerDetour, originalIsLocalPlayer);
+    if (status == MH_OK) status = createHook(kProcessTasksRva, &ProcessTasksDetour, originalProcessTasks);
+    if (status == MH_OK) status = createHook(kPedInputUpdateRva, &PedInputUpdateDetour, originalPedInputUpdate);
+    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kIsLocalPlayerRva));
+    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kProcessTasksRva));
+    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kPedInputUpdateRva));
+    if (status == MH_OK) status = MH_ApplyQueued();
+    if (status != MH_OK) {
+        for (const auto rva : {kIsLocalPlayerRva, kProcessTasksRva, kPedInputUpdateRva}) {
+            MH_QueueDisableHook(reinterpret_cast<void*>(base + rva));
+        }
+        MH_ApplyQueued();
+        SHVI_LOG("coop ped: hook installation failed (%d)", static_cast<int>(status));
+        return;
+    }
+
+    EnsureP2ControlReady();
+    hooksInstalled = true;
+    table.Bind<std::int32_t(const CoopPedControl*)>(EngineHash("VI_COOP_PED_CONTROL"), &Publish);
+    SHVI_LOG("coop ped: direct 1:1 on-foot ped control hooks installed");
+}
+
+void Disable() {
+    hooksInstalled = false;
+    ClearActive();
+    if (!imageBase) return;
+    for (const auto rva : {kIsLocalPlayerRva, kProcessTasksRva, kPedInputUpdateRva}) {
+        MH_QueueDisableHook(reinterpret_cast<void*>(imageBase + rva));
+    }
+    MH_ApplyQueued();
+}
+
+} // namespace coop_ped

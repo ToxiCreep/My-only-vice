@@ -78,30 +78,21 @@ inline float switchScore(Direction d, float dx, float dy) {
 }
 
 struct Jump {
-    Time queued = 0, started = 0, issuedAt = 0;
-    static bool runningStride(bool running, float speed) {
-        // Trial36 #11 reported running at 0.04 m/s and lost the flag at
-        // 2.40 m/s. Fast sprints (#8–10) can also have both gait flags off.
-        return std::isfinite(speed) && (speed>=2.8f || (running && speed>=1.6f));
-    }
-    // A short approach replaces idle, braking and crouched movement. The game
-    // owns takeoff and landing. Count the protection window from TASK_JUMP.
-    bool protect(bool nativeActive, Time now) const {
-        if (!started) return false;
-        if (!issuedAt) return now - started < 720;
-        return now - issuedAt < (nativeActive ? 2000u : 850u);
+    Time queued = 0, started = 0;
+    bool seenActive = false;
+    // Allow time for the player motion request to enter its native animation.
+    bool protect(bool nativeActive, Time now) {
+        if (!started || now < started) return false;
+        if (nativeActive) seenActive = true;
+        return nativeActive ? now-started < 2000u : !seenActive && now-started < 850u;
     }
     bool start(bool press, bool nativeActive, Time now) {
         if (press) queued = now + 230;
         if (now > queued) queued = 0;
-        if (!queued || nativeActive || protect(false, now)) return false;
-        queued = issuedAt = 0;
+        if (protect(nativeActive, now) || !queued || nativeActive) return false;
+        queued = 0;
         started = now;
-        return true;
-    }
-    bool issue(Time now, bool ready) {
-        if (!ready || issuedAt || !protect(false, now)) return false;
-        issuedAt = now;
+        seenActive = false;
         return true;
     }
 };

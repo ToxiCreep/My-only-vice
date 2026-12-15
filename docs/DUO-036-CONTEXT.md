@@ -65,6 +65,26 @@
     - Aceleración nativa 1:1 hasta sprint completo (`0.17 → 1.43 → 2.91 → 4.80 m/s`) sin frenado de waypoints y desaceleración natural al soltar el stick.
     - Saltos nativos desde reposo y en movimiento + conducción directa 1:1 (`bias=0.000` recta, `+1.000` derecha, `-1.000` izquierda) intactos.
 
+### 3.4 Correcciones de playtest 1:1 verificadas en Vodka 0.7.3 (14 dic 2026, Run 5: 13/13 pasos `Exit 0`)
+- **Salto y aterrizaje sin frenado (`probe/story_probe.cpp`, `probe/coop_ped_bridge.inl`):**
+  - Eliminado el frenado post-aterrizaje de `CTaskJump` (manteniendo velocidad continua `v = 5.18..5.36 m/s` al aterrizar en carrera).
+  - Arreglado `Walk + Jump` usando `jumpFlags = 0x10180` (bit `0x80` incluido tanto parado como caminando, reservando `0x10100` solo para sprint `blend >= 2.0`).
+- **Agachado + L3 (crouch-sprint) e inicio rápido de L3 (`probe/coop_ped_bridge.inl`, `probe/duo_interactions.inl`, `probe/story_probe.cpp`):**
+  - El motor nativo recibe `md+0x14B0` (`SetDesiredMoveBlend`), `flags170 |= 0x20000000`, señal MoVE `0x9F09A71D` (`0x047D840`) y patada inmediata de transición en `taskMotion+0x48A = 0x0101` + `md+0x1490` sin levantar la postura (`c=1`, `head=0.08..0.11`, transición caminar→crouch-sprint en ~29–56 ms, acelerando hasta `4.37 m/s`).
+- **Trepar/saltar obstáculos (`checkClimb` `0x0BC14A0` / `0x40DFF10` / `0x40E04E0`):**
+  - Se alocan de forma segura el detector (`0x0BC1710`) y el probe (`0x15C37C0`) y se resetea `probe+0x4F0 = 0` antes de `CanClimb` (`0x0BC4230`).
+  - Causa raíz del fallo `0xC0000005` en caminata (`blend <= 1.5`) resuelta 1:1: `0x3A3BAD0` (`0x3A3BBD3`, `cmp byte [rdi+0x3BA], 0`) asume que `GetPlayerInfo != NULL` implica `GetPlayerInfoComp != NULL`; suspender `coop_spoof::t_spoofPedPtr` únicamente durante `checkClimb` eliminó el 100 % de las excepciones SEH y permitió ejecutar la sonda física real (`st=1`) sin afectar `Walk + Jump`.
+- **Conducción 1:1 sin giro residual post-toque (`probe/coop_vehicle_bridge.inl`):**
+  - `SetVehProp` (`0x5299A50` → `0x529AB0D`) ahora escribe con `kPropWriteFlags = 1u` (bit 0 = sobrescritura forzada incondicional, evitando que `0.0f` sea rechazado por `|new| < |old|`), y limpia explícitamente `kPropSteer` (`0x74D5E091`), `kPropAiSteer` (`0xFDFFBE30`), `kPropSteerRear` (`0xCF46BC1A`) y `kPropSteerBias` (`0x2F9D3562`), más `SpoofGuard` dentro de `ComputeVehCtrlDetour`.
+  - Verificado en Run 5 (`Car36: 9/11/13`): `controlOut+0x10` vuelve exactamente a `0.0000` al soltar el stick; toque derecho (`dh=-0.047 rad`) y toque izquierdo (`dh=-0.063 rad`) coinciden con la línea base recta sin dirección (`dh=-0.073 rad`, pendiente del terreno).
+- **Submenú de vehículo P2 (`probe/story_probe.cpp`):** eliminado `p2ProactiveDriverFocus` continuo para restaurar el menú de vehículo.
+- **Compañero en Modo Historia — Cal vestido (`probe/visible_lucia.inl`, `probe/coop_ped_bridge.inl`):**
+  - Cuando Lucía no está disponible y P1 es Jason, se usa `cs_cal` (`0x78B26FDE46360CD8`).
+  - `VI_COOP_PED_DEFAULT_OUTFIT` consulta la tabla nativa de outfits por modelo (`RVA 0x0FB4C70`, 45 outfits para `cs_cal`, primero `0x6CFA5CA3`) y lo aplica mediante `VI_REQUEST_PED_OUTFIT_ASYNC` / `_0x0D705C30D6E46F42` (evitando a Cal desnudo).
+- **Apuntado mejorado (`probe/duo_aim.inl`, `probe/story_probe.cpp`, `probe/duo_aim_test.cpp`):**
+  - Filtro de línea de visión real (`HAS_ENTITY_CLEAR_LOS_TO_ENTITY`) para evitar lock a través de paredes.
+  - Lock a vehículos con cambio por flick de stick derecho entre puntos débiles nativos (`fuel_tank`, `engine`, `wheel_lf`/`rf`/`lr`/`rr`, verificados en vivo: `los=1 fuel=91 eng=66 wlf=236 wrf=271`).
+
 ## 4. Problemas / Backlog Pendiente (Priorizado — Todo con Estrategia 1:1)
 1. **[T1] Puente nativo 1:1 de locomoción y combate de Lucía (P2) a pie — COMPLETADO Y PROMOVIDO (14 dic 2026):**
    - Implementado `VI_COOP_PED_CONTROL` (`probe/coop_ped_view.h` + `probe/coop_ped_bridge.inl` en `shvi-duo-native`, sincronizado en `native/build.py` y `patches/scripthook-vi-coop.patch`) con `g_p2ControlBuf` (`0x38C0`) y 3 hooks quirúrgicos: `IsLocalPlayer` (`0x527F5C0`), `CPedIntelligence::ProcessTasks` (`0x2DB5BC0`) y `PedInputUpdate` (`0x04D8000`), compartiendo `GetPlayerControl` (`0x50718C0 -> &g_p2ControlBuf`) vía `coop_spoof` sin spoofear `IsPlayerPed`/`IsPlayerPedAlt` a pie (evitando dereferencias nulas de `CPlayerInfo` `0x4DA6540` en `0x0E23DD8`).

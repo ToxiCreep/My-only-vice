@@ -467,6 +467,8 @@ int main() {
     CHECK(std::abs(dir()->heading-.5f*kPi)<.001f && dir()->blend<=1.f);
     stick.moveRight=-1; stick.sprint=true;
     CHECK(dir()->blend>2.5f);
+    CHECK(guest_motion(stick,true,0,1,1,0)->blend>2.5f);
+    stick.sprint=false;
     CHECK(guest_motion(stick,true,0,1,1,0)->blend==1.f);
     {
         CloneSlot stride{};

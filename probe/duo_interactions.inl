@@ -8,7 +8,6 @@ if (!inVeh && !menuBlocksGameplay && !c.wheel.open && !valid(c.targetVeh) && fin
         c.wasCrouchedMoving = false;
     }
     if (in.vehTogglePressed) c.crouched=false;
-    if (c.crouched) { in.sprint=false; in.walk=true; }
     const bool interact = use && !in.aim && !in.fire && !in.vehTogglePressed && tNow >= c.trunkAt;
     bool usedBoot = false;
     if (interact && trunkSupport) {

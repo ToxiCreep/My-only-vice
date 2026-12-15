@@ -21,13 +21,18 @@ constexpr std::uintptr_t kCommitCtrlRva      = 0x51D7140;
 constexpr std::uintptr_t kPlayerInfoRva      = 0xAB778D0;
 
 constexpr std::uint32_t kPropSteer       = 0x74D5E091u;
+constexpr std::uint32_t kPropAiSteer     = 0xFDFFBE30u; // Read by ComputeVehCtrl (0x50487E0 -> 0x02CE3B0 -> controlOut+0x10)
+constexpr std::uint32_t kPropSteerRear   = 0xCF46BC1Au; // Secondary steer angle prop written alongside kPropSteer in 0x185DB7F
+constexpr std::uint32_t kPropSteerBias   = 0x2F9D3562u; // Steer bias prop read by 0x02910A0 & 0x5048071
 constexpr std::uint32_t kPropThrottle    = 0xEA0151DCu;
 constexpr std::uint32_t kPropBrake       = 0x0E83633Cu;
 constexpr std::uint32_t kPropHandbrake   = 0x281E61A5u;
 constexpr std::uint32_t kPropAiBrake     = 0x3F4BB8CCu;
 constexpr std::uint32_t kPropAiHandbrake = 0xCB2448C6u;
 constexpr std::uint32_t kPropBrakeLights = 0x72510704u;
-constexpr std::uint32_t kPropWriteFlags  = 0u;
+// Bit 0 (0x01) triggers 0x14529AB0D force-overwrite so returning steer/throttle to 0.0f
+// always replaces the previous non-zero value instead of being rejected by |new| < |old|.
+constexpr std::uint32_t kPropWriteFlags  = 1u;
 constexpr std::uint64_t kMaxStaleMs      = 350ull;
 constexpr std::size_t kVehControlSize    = 0x38C0;
 constexpr std::size_t kVehActionSize     = 0x160;
@@ -223,7 +228,8 @@ inline void SehForceCtrlCommitBit(void* comp) {
 }
 
 inline bool IsDriveControlProp(std::uint32_t hash) {
-    return hash == kPropSteer || hash == kPropThrottle || hash == kPropBrake ||
+    return hash == kPropSteer || hash == kPropAiSteer || hash == kPropSteerRear ||
+           hash == kPropSteerBias || hash == kPropThrottle || hash == kPropBrake ||
            hash == kPropHandbrake || hash == kPropAiBrake ||
            hash == kPropAiHandbrake || hash == kPropBrakeLights;
 }
@@ -298,6 +304,9 @@ inline std::uint32_t ApplyIfActive(void* veh, const char* sourceName) {
 
         const float hbVal = ctrl.handbrake ? 1.0f : 0.0f;
         WriteFloatProp(targetComp, kPropSteer, ctrl.steer);
+        WriteFloatProp(targetComp, kPropAiSteer, ctrl.steer);
+        WriteFloatProp(targetComp, kPropSteerRear, 0.0f);
+        WriteFloatProp(targetComp, kPropSteerBias, 0.0f);
         WriteFloatProp(targetComp, kPropThrottle, ctrl.throttle);
         WriteFloatProp(targetComp, kPropBrake, ctrl.brake);
         WriteFloatProp(targetComp, kPropAiBrake, ctrl.brake);
@@ -358,7 +367,15 @@ std::uint8_t CommitCtrlDetour(void* ctrlComp) {
 }
 
 std::uintptr_t ComputeVehCtrlDetour(void* veh, void* controlOut) {
-    ApplyIfActive(veh, "ComputeVehCtrl");
+    const std::uint32_t spoofId = ApplyIfActive(veh, "ComputeVehCtrl");
+    if (spoofId) {
+        struct SpoofGuard {
+            std::uint32_t prev;
+            explicit SpoofGuard(std::uint32_t id) : prev(t_spoofDriverEntityId) { t_spoofDriverEntityId = id; }
+            ~SpoofGuard() { t_spoofDriverEntityId = prev; }
+        } guard(spoofId);
+        return originalComputeVehCtrl(veh, controlOut);
+    }
     return originalComputeVehCtrl(veh, controlOut);
 }
 

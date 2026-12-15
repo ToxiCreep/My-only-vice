@@ -15,6 +15,8 @@ constexpr std::uintptr_t kSetDesiredMoveBlendRva    = 0x09C7A00;
 constexpr std::uintptr_t kMakeMotionHeadingRva      = 0x4E2D0F0;
 constexpr std::uintptr_t kSetDesiredFacingRva       = 0x4E2C700;
 constexpr std::uintptr_t kSetDesiredMoveHdgRva      = 0x4E2DD40;
+constexpr std::uintptr_t kSetMoveSprintBoolRva      = 0x047D840;
+constexpr std::uintptr_t kClearMoveSprintBoolRva    = 0x5436AF0;
 constexpr std::uintptr_t kCanSetStanceRva           = 0x077BC60;
 constexpr std::uintptr_t kSetDesiredStanceRva       = 0x077BBF0;
 constexpr std::uintptr_t kReqStanceTransRva         = 0x0A00F00;
@@ -24,6 +26,8 @@ constexpr std::uintptr_t kGetJumpVariantRva         = 0x52DD5F0;
 constexpr std::uintptr_t kRequestJumpRva            = 0x40D8EE0;
 constexpr std::uintptr_t kCheckJumpOrClimbRva       = 0x0BC11E0;
 constexpr std::uintptr_t kCheckClimbRva             = 0x0BC14A0;
+constexpr std::uintptr_t kGetOrCreateClimbDetRva    = 0x0BC1710;
+constexpr std::uintptr_t kEnsureClimbProbeRva       = 0x15C37C0;
 constexpr std::uintptr_t kDispatchClimbRva          = 0x40E04E0;
 constexpr std::uintptr_t kPlayerPedIdWrapRva        = 0x4504480;
 constexpr std::uintptr_t kGetPlayerPedWrapRva       = 0x45013E0;
@@ -34,6 +38,7 @@ constexpr std::uintptr_t kGetPedVehCompRva          = 0x4DD7540;
 constexpr std::uintptr_t kGetVehRadioCapRva         = 0x5123680;
 constexpr std::uintptr_t kEntityMakeRefRva          = 0x02A6520;
 constexpr std::uintptr_t kHudSingletonPtrRva        = 0x74FC260;
+constexpr std::uintptr_t kGetPedOutfitTableRva      = 0x0FB4C70;
 
 constexpr std::uint64_t kMaxStaleMs = 350ull;
 constexpr std::size_t kControlSize = 0x38C0;
@@ -75,15 +80,17 @@ struct alignas(16) VirtualHistoryEntry {
 // Layout initialized by 0x0BC11E0 in build 1794606036.
 struct alignas(16) NativeJumpArgs {
     std::uint8_t target[24]{};
-    std::uint32_t variant{};
-    std::uint32_t reserved{};
-    std::uint32_t bits{};
-    std::uint32_t padding{};
-    float scalar = -1.0f;
-    std::uint32_t tail{};
-    const void* extra{};
+    std::uint32_t variant{};     // +0x18
+    std::uint16_t flags1C{};     // +0x1C (tested by 0x0BC4445, 0x40DFF1F, passed to 0x40E04E0)
+    std::uint16_t pad1E{};       // +0x1E
+    std::uint32_t extraFlags{};  // +0x20
+    std::uint32_t styleHash{};   // +0x24
+    float scalar = -1.0f;        // +0x28
+    std::uint32_t tail{};        // +0x2C
+    const void* extra{};         // +0x30
 };
 static_assert(offsetof(NativeJumpArgs, variant) == 0x18 &&
+              offsetof(NativeJumpArgs, flags1C) == 0x1C &&
               offsetof(NativeJumpArgs, scalar) == 0x28 &&
               offsetof(NativeJumpArgs, extra) == 0x30 &&
               sizeof(NativeJumpArgs) == 0x40);
@@ -110,6 +117,8 @@ using SetDesiredMoveBlendFn   = void (*)(void* motionDataPlus14B0, float desired
 using MakeMotionHeadingFn     = void (*)(MotionHeadingArgs* out, float headingRad);
 using SetDesiredFacingFn      = void (*)(void* motionData, const MotionHeadingArgs* h);
 using SetDesiredMoveHdgFn     = void (*)(void* motionData, const MotionHeadingArgs* h);
+using SetMoveSprintBoolFn     = void (*)(void* motionDataPlusEB0, const std::uint8_t* val, std::uint32_t paramHash, void* ped);
+using ClearMoveSprintBoolFn   = void (*)(void* motionDataPlusEB0);
 using CanSetStanceFn          = std::uint8_t (*)(void* motionData, std::int32_t desiredStance);
 using SetDesiredStanceFn      = void (*)(void* motionData, std::int32_t desiredStance);
 using ReqStanceTransFn        = void (*)(void* motionData, std::int32_t desiredStance, std::uint8_t immediate, std::int32_t reason);
@@ -121,9 +130,12 @@ using GetJumpVariantFn        = std::uint8_t (*)(std::uint32_t entityId, int a2)
 using RequestJumpFn           = std::uint8_t (*)(void* jumpCompPlus10, NativeJumpArgs* args, std::uint32_t* flags);
 using CheckJumpOrClimbFn      = std::uint8_t (*)(void* ped, std::uint8_t variantBool);
 using CheckClimbFn            = void (*)(void* jumpCompPlus10, NativeJumpArgs* args);
+using GetOrCreateClimbDetFn   = std::uint8_t* (*)(std::uint8_t* motionData);
+using EnsureClimbProbeFn      = std::uint8_t* (*)(std::uint8_t* climbDet);
 using DispatchClimbFn         = std::uint8_t (*)(std::uint32_t entityId, std::uint16_t bits);
 using NativeWrapFn            = void (*)(void* nativeCtx);
 using EntityMakeRefInnerFn    = void (*)(void* obj, std::uint64_t* outRef, std::uint32_t kind);
+using GetPedOutfitTableFn     = const std::uint8_t* (*)(std::uint64_t modelHash);
 
 inline std::uintptr_t imageBase = 0;
 inline EntityResolveFn entityResolveFn = nullptr;
@@ -142,6 +154,8 @@ inline SetDesiredMoveBlendFn setDesiredMoveBlend = nullptr;
 inline MakeMotionHeadingFn makeMotionHeading = nullptr;
 inline SetDesiredFacingFn setDesiredFacing = nullptr;
 inline SetDesiredMoveHdgFn setDesiredMoveHeading = nullptr;
+inline SetMoveSprintBoolFn setMoveSprintBool = nullptr;
+inline ClearMoveSprintBoolFn clearMoveSprintBool = nullptr;
 inline CanSetStanceFn canSetStance = nullptr;
 inline SetDesiredStanceFn setDesiredStance = nullptr;
 inline ReqStanceTransFn reqStanceTrans = nullptr;
@@ -153,7 +167,10 @@ inline GetJumpVariantFn getJumpVariant = nullptr;
 inline RequestJumpFn requestJump = nullptr;
 inline CheckJumpOrClimbFn checkJumpOrClimb = nullptr;
 inline CheckClimbFn checkClimb = nullptr;
+inline GetOrCreateClimbDetFn getOrCreateClimbDet = nullptr;
+inline EnsureClimbProbeFn ensureClimbProbe = nullptr;
 inline DispatchClimbFn dispatchClimb = nullptr;
+inline GetPedOutfitTableFn getPedOutfitTable = nullptr;
 
 inline SRWLOCK stateLock = SRWLOCK_INIT;
 inline void* activePedPtr = nullptr;
@@ -404,12 +421,14 @@ inline std::int32_t SehQueryStanceBits(std::uint32_t entityId) {
 
 // Direct 1:1 native locomotion injection (verified in 0x108280C & 0x0DF6B17..0x0DF6EF5):
 // Feeds CPedMotionData desired move blend (0x09C7A00), desired facing (0x4E2C700),
-// and desired move heading (0x4E2DD40) directly with zero AI movement tasks.
-inline void SehApplyDirectLocomotion(std::uint8_t* md, const CoopPedControl& ctrl) {
+// desired move heading (0x4E2DD40), and instant sprint flag/MoVE signal (0x170 bit 29 + 0x9F09A71D).
+inline void SehApplyDirectLocomotion(std::uint8_t* md, void* ped, const CoopPedControl& ctrl) {
     __try {
         if (!md || !setDesiredMoveBlend || !makeMotionHeading || !setDesiredFacing || !setDesiredMoveHeading) return;
         const float blend = ClampAxis(ctrl.desiredBlend, 0.0f, 3.0f);
-        if ((ctrl.flags & kCoopPedFlagMoving) != 0u && blend > 0.01f && std::isfinite(ctrl.desiredHeading)) {
+        const bool moving = (ctrl.flags & kCoopPedFlagMoving) != 0u && blend > 0.01f;
+        const bool sprinting = moving && (ctrl.flags & kCoopPedFlagSprint) != 0u && blend > 1.5f;
+        if (moving && std::isfinite(ctrl.desiredHeading)) {
             MotionHeadingArgs h{};
             h.rate = 0.0f;
             h.weight = 0.5f;
@@ -424,7 +443,42 @@ inline void SehApplyDirectLocomotion(std::uint8_t* md, const CoopPedControl& ctr
             makeMotionHeading(&h2, ctrl.desiredHeading);
             setDesiredMoveHeading(md, &h2);
         }
+        const std::uint32_t prevGait = *reinterpret_cast<const std::uint32_t*>(md + 0x14B0 + 0x1C);
         setDesiredMoveBlend(md + 0x14B0, blend);
+        auto* flags170 = reinterpret_cast<std::uint32_t*>(md + 0x170);
+        if (sprinting) {
+            *flags170 |= 0x20000000u;
+            if (setMoveSprintBool && ped) {
+                const std::uint8_t one = 1u;
+                setMoveSprintBool(md + 0xEB0, &one, 0x9F09A71Du, ped);
+            }
+            // 0x0907190 skips taskMotion+0x48A=0x0101 on walk->sprint transitions and CMovePed
+            // slowly ramps md+0x1490 (current blend) through the walk-start band (~840ms lag).
+            // Kick gait re-evaluation immediately and nudge current blend past the 1.0 walk ceiling
+            // both on sprint entry (prevGait < 4) and while still stuck in walk-start (< 1.15).
+            auto* curBlendPtr = reinterpret_cast<float*>(md + 0x1490);
+            const std::uint32_t curMode = *reinterpret_cast<const std::uint32_t*>(md + 0x1490 + 0x08);
+            auto* curGaitPtr = reinterpret_cast<std::uint32_t*>(md + 0x1490 + 0x0C);
+            const bool stuckInWalkStart = (curMode == 0u && *curBlendPtr < 1.15f) ||
+                                          (curMode > 0u && curMode <= 2u && *curGaitPtr < 2u);
+            if (prevGait < 4u || stuckInWalkStart) {
+                std::uint8_t* taskMotion = *reinterpret_cast<std::uint8_t* const*>(md + 0x1EB0);
+                if (taskMotion) {
+                    *reinterpret_cast<std::uint16_t*>(taskMotion + 0x48A) = 0x0101u;
+                }
+                if (curMode == 0u) {
+                    if (*curBlendPtr < 2.0f) *curBlendPtr = 2.0f;
+                } else if (curMode <= 2u && *curGaitPtr < 3u) {
+                    *curGaitPtr = 3u;
+                    if (*curBlendPtr < 0.6f) *curBlendPtr = 0.6f;
+                }
+            }
+        } else {
+            *flags170 &= ~0x20000000u;
+            if (clearMoveSprintBool && *reinterpret_cast<const std::int32_t*>(md + 0xEC4) == 1) {
+                clearMoveSprintBool(md + 0xEB0);
+            }
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -458,9 +512,13 @@ inline void SehResetClimbAsyncProbe(std::uint32_t entityId) {
         if (!getPedMotionData || !entityId) return;
         std::uint8_t* md = getPedMotionData(entityId);
         if (!md) return;
-        std::uint8_t* det = *reinterpret_cast<std::uint8_t**>(md + 0x1710);
+        // 0x0BC4511 falls back to ped == g_PlayerPed if det (+0x1710) or probe (+0x20) is NULL.
+        // Ensure both are lazily allocated via GTA VI's native allocators before CanClimb runs.
+        std::uint8_t* det = getOrCreateClimbDet ? getOrCreateClimbDet(md)
+                                                : *reinterpret_cast<std::uint8_t**>(md + 0x1710);
         if (!det) return;
-        std::uint8_t* probe = *reinterpret_cast<std::uint8_t**>(det + 0x20);
+        std::uint8_t* probe = ensureClimbProbe ? ensureClimbProbe(det)
+                                               : *reinterpret_cast<std::uint8_t**>(det + 0x20);
         if (!probe) return;
         // 0x0BC4511 requires asyncProbe->state (+0x4F0) == 0 for non-g_PlayerPed peds to pass CanClimb.
         *reinterpret_cast<std::int32_t*>(probe + 0x4F0) = 0;
@@ -468,7 +526,61 @@ inline void SehResetClimbAsyncProbe(std::uint32_t entityId) {
     }
 }
 
-inline bool SehDispatchNativeJump(void* ped, std::uint32_t entityId, bool moving, bool allowClimb, bool* outClimbed = nullptr) {
+inline std::uint32_t QueryPedDefaultOutfit(std::uint64_t modelHash) {
+    __try {
+        if (!getPedOutfitTable || !modelHash) return 0u;
+        const std::uint8_t* table = getPedOutfitTable(modelHash);
+        if (!table) return 0u;
+        const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(table + 0x04);
+        const std::uint8_t* items = *reinterpret_cast<const std::uint8_t* const*>(table + 0x08);
+        if (count == 0u || !items) return 0u;
+        return *reinterpret_cast<const std::uint32_t*>(items);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+inline bool SehTryNativeClimbOnce(std::uint8_t* comp, std::uint32_t entityId, std::uint8_t variantBool,
+                                  std::uint16_t tryFlags) {
+    const void* const prevSpoofPed = coop_spoof::t_spoofPedPtr;
+    bool climbed = false;
+    __try {
+        comp[0x452] = 0u;
+        comp[0x454] = 0u;
+        SehResetClimbAsyncProbe(entityId);
+        NativeJumpArgs climbArgs{};
+        if (variantBool) climbArgs.variant = 0x21u;
+        climbArgs.flags1C = tryFlags;
+        // 0x3A3BAD0 assumes GetPlayerInfo(ped, 1) != NULL implies GetPlayerInfoComp(id) != NULL
+        // and dereferences [rdi+0x3BA] when blend <= 1.5; suspend spoof only across checkClimb.
+        coop_spoof::t_spoofPedPtr = nullptr;
+        checkClimb(comp + 0x10, &climbArgs);
+        coop_spoof::t_spoofPedPtr = prevSpoofPed;
+        if ((comp[0x454] & 4u) != 0u) {
+            if (dispatchClimb(entityId, climbArgs.flags1C) != 0u) {
+                climbed = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        coop_spoof::t_spoofPedPtr = prevSpoofPed;
+        return false;
+    }
+    return climbed;
+}
+
+inline bool SehTryNativeClimb(std::uint8_t* comp, std::uint32_t entityId, std::uint8_t variantBool) {
+    if (!comp || !checkClimb || !dispatchClimb) return false;
+    // Try 1:1 native flags1C=0 first (exact 0x0BC11E0 args -> 0x40DFF10 sets sync probe bit 0 & bit 5),
+    // then fallback to flags1C=4 (bypasses 0x0BC4445 motion threshold when pressed flush against a wall).
+    for (const std::uint16_t tryFlags : {static_cast<std::uint16_t>(0u), static_cast<std::uint16_t>(4u)}) {
+        if (SehTryNativeClimbOnce(comp, entityId, variantBool, tryFlags)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool SehDispatchNativeJump(void* ped, std::uint32_t entityId, bool moving, float desiredBlend, bool allowClimb, bool* outClimbed = nullptr) {
     if (outClimbed) *outClimbed = false;
     __try {
         if (!getJumpComp || !requestJump) return false;
@@ -479,32 +591,29 @@ inline bool SehDispatchNativeJump(void* ped, std::uint32_t entityId, bool moving
         }
         std::uint8_t variantBool = getJumpVariant ? getJumpVariant(entityId, 0) : 0u;
         // Always reset per-frame check cache at comp+0x452 (comp+0x10+0x442) and result bits at comp+0x454.
-        // Without clearing comp+0x452, 0x0BC14A0 (CheckClimb) permanently skips after the first press on P2.
         comp[0x452] = 0u;
         comp[0x454] = 0u;
 
-        if (allowClimb && checkClimb && dispatchClimb) {
-            SehResetClimbAsyncProbe(entityId);
-            NativeJumpArgs climbArgs{};
-            if (variantBool) climbArgs.variant = 0x21u;
-            // Bit 2 (0x4) in args.bits bypasses the stationary stick-magnitude threshold at 0x0BC4445
-            // so pressing Jump while pressed against a ledge/wall runs the synchronous 15C3660 climb probe.
-            climbArgs.bits = 4u;
-            checkClimb(comp + 0x10, &climbArgs);
-            if ((comp[0x454] & 4u) != 0u) {
-                if (dispatchClimb(entityId, static_cast<std::uint16_t>(climbArgs.bits)) != 0u) {
-                    if (outClimbed) *outClimbed = true;
-                    return true;
-                }
-            }
-            comp[0x452] = 0u;
-            comp[0x454] = 0u;
+        if (allowClimb && SehTryNativeClimb(comp, entityId, variantBool)) {
+            if (outClimbed) *outClimbed = true;
+            return true;
         }
+        comp[0x452] = 0u;
+        comp[0x454] = 0u;
 
         NativeJumpArgs args{};
         if (variantBool) args.variant = 0x21u;
-        std::uint32_t jumpFlags = moving ? 0x10100u : 0x10180u;
-        return requestJump(comp + 0x10, &args, &jumpFlags) != 0;
+        // Use running-jump flags (0x10100) only when sprinting (blend >= 2.0); standing AND walking
+        // must include bit 0x80 (0x10180) so low-speed walk jumps never abort in CTaskJump st0.
+        std::uint32_t jumpFlags = (moving && desiredBlend >= 2.0f) ? 0x10100u : 0x10180u;
+        if (requestJump(comp + 0x10, &args, &jumpFlags) != 0) return true;
+        if (jumpFlags != 0x10180u) {
+            comp[0x452] = 0u;
+            comp[0x454] = 0u;
+            std::uint32_t fallbackFlags = 0x10180u;
+            return requestJump(comp + 0x10, &args, &fallbackFlags) != 0;
+        }
+        return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -544,20 +653,25 @@ inline bool ResolveActivePed(void* ped, std::uint32_t* outId, CoopPedControl* ou
 }
 
 void MotionTickPreConsumeDetour(void* motionData, std::uint8_t flag) {
-    originalMotionTickPreConsume(motionData, flag);
     void* ped = SehReadPedFromMotionData(motionData);
     std::uint32_t pedId = 0;
     CoopPedControl ctrl{};
-    if (!ResolveActivePed(ped, &pedId, &ctrl)) return;
-    auto* md = static_cast<std::uint8_t*>(motionData);
-    const std::int32_t wantStance = (ctrl.flags & kCoopPedFlagCrouch) ? 1 : 0;
-    SehApplySmoothStance(md, wantStance);
-    if ((ctrl.flags & kCoopPedFlagDriveMotion) != 0u) {
-        if (!observedDirectMotion.exchange(true, std::memory_order_relaxed)) {
-            SHVI_LOG("coop ped: 1:1 native on-foot locomotion active (ped=%p id=%u)", ped, pedId);
+    const bool active = ResolveActivePed(ped, &pedId, &ctrl);
+    if (active) {
+        auto* md = static_cast<std::uint8_t*>(motionData);
+        const std::int32_t wantStance = (ctrl.flags & kCoopPedFlagCrouch) ? 1 : 0;
+        SehApplySmoothStance(md, wantStance);
+        if ((ctrl.flags & kCoopPedFlagDriveMotion) != 0u) {
+            if (!observedDirectMotion.exchange(true, std::memory_order_relaxed)) {
+                SHVI_LOG("coop ped: 1:1 native on-foot locomotion active (ped=%p id=%u)", ped, pedId);
+            }
+            SehApplyDirectLocomotion(md, ped, ctrl);
         }
-        SehApplyDirectLocomotion(md, ctrl);
+        PedSpoofGuard guard(ped, g_p2ControlBuf);
+        originalMotionTickPreConsume(motionData, flag);
+        return;
     }
+    originalMotionTickPreConsume(motionData, flag);
 }
 
 std::uint8_t IsLocalPlayerDetour(void* ped, std::uint8_t a2, std::uint8_t a3, std::uint8_t a4) {
@@ -827,7 +941,7 @@ std::int32_t Publish(const CoopPedControl* input) {
             SehWriteDesiredHeadingForJump(entityId, clean.desiredHeading);
         }
         bool climbed = false;
-        if (SehDispatchNativeJump(ped, entityId, moving, allowClimb, &climbed)) {
+        if (SehDispatchNativeJump(ped, entityId, moving, clean.desiredBlend, allowClimb, &climbed)) {
             result |= kCoopPedJumpAccepted;
             if (climbed && !observedClimbDispatch.exchange(true, std::memory_order_relaxed)) {
                 SHVI_LOG("coop ped: direct 1:1 native climb/vault dispatched (ped=%p id=%u)", ped, entityId);
@@ -892,6 +1006,16 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
     checkJumpOrClimb = reinterpret_cast<CheckJumpOrClimbFn>(base + kCheckJumpOrClimbRva);
     checkClimb = reinterpret_cast<CheckClimbFn>(base + kCheckClimbRva);
     dispatchClimb = reinterpret_cast<DispatchClimbFn>(base + kDispatchClimbRva);
+    constexpr std::uint8_t getClimbDetPrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x28,
+                                               0x48, 0x8B, 0x81, 0x10, 0x17, 0x00};
+    constexpr std::uint8_t ensureClimbPrbPrefix[]{0x56, 0x48, 0x83, 0xEC, 0x20, 0x48,
+                                                  0x8B, 0x41, 0x20, 0x48, 0x85, 0xC0};
+    if (matches(kGetOrCreateClimbDetRva, getClimbDetPrefix)) {
+        getOrCreateClimbDet = reinterpret_cast<GetOrCreateClimbDetFn>(base + kGetOrCreateClimbDetRva);
+    }
+    if (matches(kEnsureClimbProbeRva, ensureClimbPrbPrefix)) {
+        ensureClimbProbe = reinterpret_cast<EnsureClimbProbeFn>(base + kEnsureClimbProbeRva);
+    }
 
     const auto createHook = [base](std::uintptr_t rva, auto detour, auto& original) {
         void* trampoline = nullptr;
@@ -921,6 +1045,13 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
         return;
     }
 
+    constexpr std::uint8_t getOutfitTblPrefix[]{0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+                                                0x20, 0x48, 0x8B, 0x3D, 0xC2, 0x49};
+    if (matches(kGetPedOutfitTableRva, getOutfitTblPrefix)) {
+        getPedOutfitTable = reinterpret_cast<GetPedOutfitTableFn>(base + kGetPedOutfitTableRva);
+        table.Bind<std::uint32_t(std::uint64_t)>(EngineHash("VI_COOP_PED_DEFAULT_OUTFIT"), &QueryPedDefaultOutfit);
+    }
+
     EnsureP2ControlReady();
     hooksInstalled = true;
     table.Bind<std::int32_t(const CoopPedControl*)>(EngineHash("VI_COOP_PED_CONTROL"), &Publish);
@@ -938,6 +1069,10 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
                                              0x00, 0xE9, 0x04, 0x00, 0x00, 0x00};
     constexpr std::uint8_t setMoveHdgPrefix[]{0x41, 0x56, 0x56, 0x57, 0x55, 0x53,
                                               0x48, 0x81, 0xEC, 0x00, 0x01, 0x00};
+    constexpr std::uint8_t setSprintBoolPrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x28,
+                                                 0x83, 0x79, 0x14, 0x01, 0x75, 0x0B};
+    constexpr std::uint8_t clrSprintBoolPrefix[]{0x56, 0x48, 0x83, 0xEC, 0x20, 0x48,
+                                                 0x8B, 0x41, 0x08, 0x48, 0x85, 0xC0};
     constexpr std::uint8_t canStancePrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x28,
                                              0x8B, 0x41, 0x14, 0x40, 0xB6, 0x01};
     constexpr std::uint8_t setStancePrefix[]{0x48, 0x83, 0xC1, 0x10, 0xE9, 0x07,
@@ -959,6 +1094,11 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
         makeMotionHeading     = reinterpret_cast<MakeMotionHeadingFn>(base + kMakeMotionHeadingRva);
         setDesiredFacing      = reinterpret_cast<SetDesiredFacingFn>(base + kSetDesiredFacingRva);
         setDesiredMoveHeading = reinterpret_cast<SetDesiredMoveHdgFn>(base + kSetDesiredMoveHdgRva);
+        if (matches(kSetMoveSprintBoolRva, setSprintBoolPrefix) &&
+            matches(kClearMoveSprintBoolRva, clrSprintBoolPrefix)) {
+            setMoveSprintBool   = reinterpret_cast<SetMoveSprintBoolFn>(base + kSetMoveSprintBoolRva);
+            clearMoveSprintBool = reinterpret_cast<ClearMoveSprintBoolFn>(base + kClearMoveSprintBoolRva);
+        }
         canSetStance          = reinterpret_cast<CanSetStanceFn>(base + kCanSetStanceRva);
         setDesiredStance      = reinterpret_cast<SetDesiredStanceFn>(base + kSetDesiredStanceRva);
         reqStanceTrans        = reinterpret_cast<ReqStanceTransFn>(base + kReqStanceTransRva);

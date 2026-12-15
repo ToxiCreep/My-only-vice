@@ -14,6 +14,7 @@ auto guestAim = [&](CloneSlot& c, const CloneInput& input, Vec3 origin, bool fre
             (hasHumanPed && !A::IS_PED_HUMAN(ref)))) return false;
         Vec3 p = A::GET_ENTITY_COORDS(ref,true);
         if (!finite(p) || dist_sq(origin,p) > 45.f*45.f) return false;
+        if (hasLos && !A::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(c.actor, ref, false, false)) return false;
         float x,y;
         return !hasScreenCoord || project(p,x,y);
     };
@@ -76,7 +77,44 @@ auto guestAim = [&](CloneSlot& c, const CloneInput& input, Vec3 origin, bool fre
     c.freeAimPitch = 0.f;
     c.freeAimAt = tNow;
     Vec3 base = A::GET_ENTITY_COORDS(c.lastAimLock,true);
-    if (c.vehicleLock) return c.reticle = base;
+    auto tryVehicleBone = [&](const char* name, Vec3& out) {
+        if (!hasBoneIndex || !hasBonePos || !name) return false;
+        const auto idx = A::GET_ENTITY_BONE_INDEX_BY_NAME(c.lastAimLock, static_cast<int>(joaat(name)));
+        if (idx < 0) return false;
+        const Vec3 pt = A::GET_WORLD_POSITION_OF_ENTITY_BONE(c.lastAimLock, idx);
+        if (!finite(pt) || dist_sq(base, pt) >= 36.f) return false;
+        out = pt;
+        return true;
+    };
+    if (c.vehicleLock) {
+        Vec3 weak{};
+        switch (c.flick.zone) {
+        case D::Up:
+            if (tryVehicleBone("fuel_tank", weak) || tryVehicleBone("engine", weak) ||
+                tryVehicleBone("engineblock", weak)) return c.reticle = weak;
+            return c.reticle = {base.x, base.y, base.z + .25f};
+        case D::Left:
+            if (tryVehicleBone("wheel_lf", weak) || tryVehicleBone("wheel_lr", weak)) return c.reticle = weak;
+            return c.reticle = {base.x - .75f * camRx, base.y - .75f * camRy, base.z - .35f};
+        case D::Right:
+            if (tryVehicleBone("wheel_rf", weak) || tryVehicleBone("wheel_rr", weak)) return c.reticle = weak;
+            return c.reticle = {base.x + .75f * camRx, base.y + .75f * camRy, base.z - .35f};
+        case D::Down: {
+            Vec3 lr{}, rr{};
+            const bool hasLr = tryVehicleBone("wheel_lr", lr);
+            const bool hasRr = tryVehicleBone("wheel_rr", rr);
+            if (hasLr && hasRr)
+                return c.reticle = (dist_sq(origin, lr) <= dist_sq(origin, rr)) ? lr : rr;
+            if (hasLr) return c.reticle = lr;
+            if (hasRr) return c.reticle = rr;
+            return c.reticle = {base.x, base.y, base.z - .35f};
+        }
+        default:
+            if (tryVehicleBone("seat_dside_f", weak) || tryVehicleBone("windscreen", weak))
+                return c.reticle = weak;
+            return c.reticle = base;
+        }
+    }
     const char* bone = "skel_spine3";
     float z = .25f, side = 0.f;
     switch (c.flick.zone) {

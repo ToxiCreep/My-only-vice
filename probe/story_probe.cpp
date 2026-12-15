@@ -2124,10 +2124,10 @@ std::optional<GuestMotion> guest_motion(const CloneInput& in,bool crouched,
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(mag) ||
         mag<=.08f || x*x+y*y<.00001f) return std::nullopt;
     const float strength=std::min(mag,1.f);
-    const bool run=in.sprint && !in.walk && !crouched && strength>.25f;
+    const bool run=in.sprint && !in.walk && strength>.25f;
     // Direct 1:1 CPedMotionData desired move blend: smooth analog walk/crouch (0.25..1.0)
-    // and full native sprint (3.0) with natural animation rate (1.0).
-    const float blend = run ? 3.0f : (crouched ? (0.25f + 0.75f * strength) : (0.25f + 0.75f * strength));
+    // and full native sprint / crouch-sprint (3.0) with natural animation rate (1.0).
+    const float blend = run ? 3.0f : (0.25f + 0.75f * strength);
     return GuestMotion{wrap_rad(std::atan2(-x,y)), blend, 1.0f};
 }
 
@@ -2335,6 +2335,7 @@ void run(void*) {
     const bool hasSetCtrlVal    = has("SET_CONTROL_VALUE_NEXT_FRAME");
     const bool hasTargetMode    = has("SET_PLAYER_TARGETING_MODE");
     const bool hasScreenCoord   = has("GET_SCREEN_COORD_FROM_WORLD_COORD");
+    const bool hasLos           = has("HAS_ENTITY_CLEAR_LOS_TO_ENTITY");
     const bool hasPickupObjExist= has("DOES_PICKUP_OBJECT_EXIST");
     const bool hasIsAttached    = has("IS_ENTITY_ATTACHED");
     const bool hasDeleteObj     = has("DELETE_OBJECT");
@@ -2368,6 +2369,21 @@ void run(void*) {
             }
         }
         return 0;
+    };
+
+    constexpr trainer::ModelKey kCalModel = 0x78B26FDE46360CD8ull; // cs_cal
+    const auto fallback_guest_model = [&](Ref lead) -> trainer::ModelKey {
+        auto validModel = [&](trainer::ModelKey model) {
+            return model && has("IS_MODEL_A_PED") && trainer::ModelQuery("IS_MODEL_A_PED", model);
+        };
+        bool playingJason = false;
+        if (has("VI_GET_PLAYER_CHARACTER_HASH")) {
+            auto who = (std::uint32_t)A::VI_GET_PLAYER_CHARACTER_HASH(A::GET_PLAYER_INDEX());
+            playingJason = (who == joaat("jason") || who == joaat("player_jason"));
+        }
+        // When story Lucia is not available in the current chapter and P1 is Jason, use Cal (cs_cal).
+        if (playingJason && validModel(kCalModel)) return kCalModel;
+        return lucia_model(lead);
     };
 
     trainer::ModelKey spawnModel = 0;
@@ -3750,18 +3766,14 @@ void run(void*) {
                 }
             }
             // Vehicle submenu focus rules:
-            // - If P2 is passenger while P1 drives, NEVER steal PLAYER_PED_ID() from P1 (the driver),
-            //   otherwise the native vehicle submenu disables driver options.
-            // - If P2 is driver, publish interact focus proactively once seated (when P1 isn't opening
-            //   its own menu or boarding/leaving) so frame 0 of D-pad Left already sees P2 as driver.
+            // - Never hijack PLAYER_PED_ID() continuously while just driving, otherwise GTA VI's
+            //   vehicle menu manager script sees a non-player ped and refuses to open the submenu.
+            // - Redirect focus ONLY during the active D-pad Left press / 500ms grace window when
+            //   P2 is driver (or alone in a separate vehicle).
             const bool guestVehMenuLatch = inVeh && !menuBlocksGameplay &&
                 (guestVehMenuActive || tNow < c.vehMenuGraceUntilMs);
-            const bool p2ProactiveDriverFocus = inVeh && driving && !menuBlocksGameplay && !p1OpeningVehMenu &&
-                tNow >= c.leavePendingUntilMs && tNow >= p1LeavingUntil &&
-                (!allInSameVeh || (ride.confirmed && !ride.approaching));
-            const bool wantVehFocus = hasInteractFocus &&
-                ((driving && (guestVehMenuLatch || p2ProactiveDriverFocus)) ||
-                 (!driving && !allInSameVeh && guestVehMenuLatch));
+            const bool wantVehFocus = hasInteractFocus && guestVehMenuLatch &&
+                (driving || !allInSameVeh);
             if (wantVehFocus) {
                 const CoopInteractFocus focus{c.actor.lo, c.actor.hi, 1u, {}};
                 shvi::invoke<std::int32_t>(kPublishCoopInteractFocus, &focus);
@@ -3811,17 +3823,8 @@ void run(void*) {
                 c.sprintIdleSinceMs=0;
             } else {
                 if (sprintEdge) {
-                    if (c.crouched) {
-                        // Smoothly stand up via native CPedMotionData stance transition and enter sprint.
-                        c.crouched=false;
-                        c.wasCrouchedMoving=false;
-                        c.sprintLatched=true;
-                    } else {
-                        c.sprintLatched=!c.sprintLatched;
-                    }
-                    c.sprintIdleSinceMs=0;
-                } else if (c.crouched) {
-                    c.sprintLatched=false;
+                    // Keep current stance (standing OR crouched) so L3 while crouched runs in crouch 1:1.
+                    c.sprintLatched=!c.sprintLatched;
                     c.sprintIdleSinceMs=0;
                 } else if (stickMag<=.08f) {
                     if (!c.sprintIdleSinceMs) c.sprintIdleSinceMs=tNow;
@@ -3844,7 +3847,7 @@ void run(void*) {
                     return kCoopPedUnbound;
                 }
                 std::uint32_t pflags = 0u;
-                if (in.sprint && !c.crouched) pflags |= kCoopPedFlagSprint;
+                if (in.sprint) pflags |= kCoopPedFlagSprint;
                 if (in.jumpPressed || c.jump.started) pflags |= kCoopPedFlagJump;
                 if (c.crouched) pflags |= kCoopPedFlagCrouch;
                 if (in.aim || c.wasAiming) pflags |= kCoopPedFlagAim;
@@ -3863,7 +3866,11 @@ void run(void*) {
                 c.directPedControlActive = (res & kCoopPedApplied) != 0;
                 return res;
             };
-            // Protect the native jump from competing locomotion and aim tasks.
+            const auto liveMotion = guest_motion(in, c.crouched, camFx, camFy, camRx, camRy);
+            const float liveHeading = liveMotion ? liveMotion->heading : c.walkHeading;
+            const float liveBlend = liveMotion ? liveMotion->blend : 0.0f;
+            // Protect the native jump from competing locomotion and aim tasks while keeping
+            // live CPedMotionData blend/heading active so walk-jump never aborts and landing never hard-brakes.
             if (inVeh || !finite(cpos) || !valid(player) || !api->entity_ptr) c.jump = {};
             else if (in.jumpPressed || c.jump.queued || c.jump.started) {
                 const bool airborne = checkAir && A::IS_ENTITY_IN_AIR(c.actor);
@@ -3875,7 +3882,7 @@ void run(void*) {
                 if (blocked) {
                     c.wasMoving=c.wasCrouchedMoving=c.wasSprinting=false;
                     c.jump = {};
-                    publishDirectPed(false, false, c.walkHeading, 0.0f);
+                    publishDirectPed(false, false, liveHeading, 0.0f);
                     continue;
                 }
                 if (menuBlocksGameplay || device==InputDevice::None || c.wheel.open) {
@@ -3883,7 +3890,7 @@ void run(void*) {
                 } else if (c.jump.start(in.jumpPressed,active,tNow)) {
                     bool accepted = false;
                     if (hasDirectPedCtrl) {
-                        const std::int32_t res = publishDirectPed(false, true, c.walkHeading, c.walkBlend);
+                        const std::int32_t res = publishDirectPed(true, true, liveHeading, liveBlend);
                         accepted = (res & kCoopPedJumpAccepted) != 0;
                     } else {
                         accepted = duo::requestPlayerJump(api->entity_ptr(&player),
@@ -3899,7 +3906,11 @@ void run(void*) {
                     } else c.jump={};
                 }
                 if (c.jump.protect(active,tNow)) {
-                    publishDirectPed(false, false, c.walkHeading, c.walkBlend);
+                    if (liveMotion) {
+                        c.walkHeading = liveHeading;
+                        c.walkBlend = liveBlend;
+                    }
+                    publishDirectPed(true, false, liveHeading, liveBlend);
                     continue;
                 }
                 c.jump.started=0;
@@ -4208,16 +4219,16 @@ void run(void*) {
 
             if (hasInfClip) A::SET_PED_INFINITE_AMMO_CLIP(c.actor, infiniteAmmo);
             const auto motion=guest_motion(in,c.crouched,camFx,camFy,camRx,camRy);
-            const bool traversalBusy = !finite(cpos) ||
-                (checkAir && A::IS_ENTITY_IN_AIR(c.actor)) ||
+            const bool directTraversalBlocked = !finite(cpos) ||
                 (hasIsRagdoll && A::IS_PED_RAGDOLL(c.actor)) ||
                 (checkClimb && A::IS_PED_CLIMBING(c.actor)) ||
                 (checkVault && A::IS_PED_VAULTING(c.actor)) ||
                 (checkSwim && A::IS_PED_SWIMMING(c.actor));
+            const bool traversalBusy = directTraversalBlocked || (checkAir && A::IS_ENTITY_IN_AIR(c.actor));
             if (hasDirectPedCtrl) {
                 // Pure 1:1 native on-foot locomotion via CPedMotionData (0x0DA39A0 -> 0x09C7A00 / 0x4E2C700 / 0x4E2DD40).
-                // Zero AI movement tasks (no TASK_GO_STRAIGHT_TO_COORD, TASK_STAND_STILL, TASK_DUCK, FORCE_PED_MOTION_STATE).
-                if (traversalBusy) {
+                // Keep live blend/heading fed while airborne so landing flows seamlessly into walk/sprint with zero stop.
+                if (directTraversalBlocked) {
                     c.wasMoving = false;
                     c.wasCrouchedMoving = false;
                     c.wasSprinting = false;
@@ -4226,7 +4237,7 @@ void run(void*) {
                 }
                 if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, 3.0f);
                 if (motion) {
-                    const bool wantSprint = in.sprint && !c.crouched && motion->blend > 1.05f;
+                    const bool wantSprint = in.sprint && motion->blend > 1.05f;
                     const float targetBlend = wantSprint ? 3.0f : motion->blend;
                     c.walkHeading = motion->heading;
                     c.walkBlend = targetBlend;

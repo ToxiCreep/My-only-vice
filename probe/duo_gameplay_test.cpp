@@ -248,9 +248,10 @@ int main() {
     action(7000,kXInputB); action(7050,kXInputB);
     CHECK(c.crouched && !openLid);
     action(7410,0);
-    CHECK(motionForces==1 && lastMotionHash==joaat("motionstate_crouch_idle") && ducks==0);
+    // Smooth 1:1 crouch uses native CPedMotionData stance transitions (zero FORCE_PED_MOTION_STATE / TASK_DUCK / CLEAR_PED_TASKS).
+    CHECK(motionForces==0 && ducks==0 && clears==0);
     action(7450,kXInputB);
-    CHECK(motionForces==2 && lastMotionHash==joaat("motionstate_idle") && clears==1);
+    CHECK(motionForces==0 && ducks==0 && clears==0);
     CHECK(!c.crouched);
     action(7550,kXInputDpadRight); action(8400,kXInputDpadRight);
     CHECK(openLid==1 && !closeLid);
@@ -465,8 +466,8 @@ int main() {
     stick.moveFwd=0; stick.moveRight=-.35f;
     CHECK(std::abs(dir()->heading-.5f*kPi)<.001f && dir()->blend<=1.f);
     stick.moveRight=-1; stick.sprint=true;
-    CHECK(dir()->blend>1.f);
-    CHECK(guest_motion(stick,true,0,1,1,0)->blend==.75f);
+    CHECK(dir()->blend>2.5f);
+    CHECK(guest_motion(stick,true,0,1,1,0)->blend==1.f);
     {
         CloneSlot stride{};
         GuestMotion motion{.01f,1.f,1.f};

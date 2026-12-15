@@ -1,19 +1,10 @@
-// Executed only for a live guest. Crouch and context action never issue combat tasks.
+// Executed only for a live guest. Crouch uses 1:1 native CPedMotionData smooth stance
+// (zero FORCE_PED_MOTION_STATE / TASK_DUCK / CLEAR_PED_TASKS snaps).
 const bool use = in.interactHeld && !c.interactionHeld;
 c.interactionHeld = in.interactHeld;
 if (!inVeh && !menuBlocksGameplay && !c.wheel.open && !valid(c.targetVeh) && finite(cpos)) {
     if (in.crouchPressed && !in.vehTogglePressed) {
         c.crouched = !c.crouched;
-        const bool stickMoving = std::hypot(in.moveFwd, in.moveRight) > .08f;
-        if (!c.crouched) {
-            // Stand up cleanly via native motion state without stalling movement.
-            if (forcePosture) A::FORCE_PED_MOTION_STATE(c.actor, joaat(stickMoving ? "motionstate_walk" : "motionstate_idle"), false, 0, false);
-            if (!stickMoving && hasClearTask && !in.aim && !in.fire) A::CLEAR_PED_TASKS(c.actor, false, true);
-        } else if (!stickMoving) {
-            // Enter native persistent crouch idle (arg4=1) instead of TASK_DUCK so movement/aim stay crouched.
-            if (forcePosture) A::FORCE_PED_MOTION_STATE(c.actor, joaat("motionstate_crouch_idle"), false, 1, false);
-            else if (!in.aim && !in.fire && !c.wasAiming && canDuck) A::TASK_DUCK(c.actor, -1);
-        }
         c.wasCrouchedMoving = false;
     }
     if (in.vehTogglePressed) c.crouched=false;

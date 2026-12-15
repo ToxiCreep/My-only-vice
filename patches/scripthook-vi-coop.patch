@@ -500,32 +500,46 @@ index 0000000..f30585d
 +inline constexpr int kCoopViewApplied = 1;
 diff --git a/src/games/gta6/coop_ped_bridge.inl b/src/games/gta6/coop_ped_bridge.inl
 new file mode 100644
-index 0000000..00d0753
+index 0000000..57a87be
 --- /dev/null
 +++ b/src/games/gta6/coop_ped_bridge.inl
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,1050 @@
 +// Direct 1:1 co-op on-foot ped control bridge for GTA VI (Scarlett 1794606036).
 +// Included inside anonymous namespace in gta6_profile.cpp after coop_vehicle_bridge.inl.
 +// Shares IsPlayerPed / IsPlayerPedAlt / GetPlayerInfo detours with coop_vehicle via coop_spoof.
 +namespace coop_ped {
 +
-+constexpr std::uintptr_t kIsLocalPlayerRva      = 0x527F5C0;
-+constexpr std::uintptr_t kLocalPlayerTableRva   = 0x98C15A0;
-+constexpr std::uintptr_t kLocalPlayerPtrRva     = 0xA02DFD0;
-+constexpr std::uintptr_t kPlayerPedGlobalRva    = 0xAB56E38;
-+constexpr std::uintptr_t kProcessTasksRva       = 0x2DB5BC0;
-+constexpr std::uintptr_t kPedInputUpdateRva     = 0x04D8000;
-+constexpr std::uintptr_t kGetPedMotionDataRva   = 0x4D9F7C0;
-+constexpr std::uintptr_t kGetJumpCompRva        = 0x05295A0;
-+constexpr std::uintptr_t kGetJumpVariantRva     = 0x52DD5F0;
-+constexpr std::uintptr_t kRequestJumpRva        = 0x40D8EE0;
-+constexpr std::uintptr_t kCheckJumpOrClimbRva   = 0x0BC11E0;
-+constexpr std::uintptr_t kCheckClimbRva         = 0x0BC14A0;
-+constexpr std::uintptr_t kDispatchClimbRva      = 0x40E04E0;
-+constexpr std::uintptr_t kPlayerPedIdWrapRva    = 0x4504480;
-+constexpr std::uintptr_t kGetPlayerPedWrapRva   = 0x45013E0;
-+constexpr std::uintptr_t kEntityMakeRefRva      = 0x02A6520;
-+constexpr std::uintptr_t kHudSingletonPtrRva    = 0x74FC260;
++constexpr std::uintptr_t kIsLocalPlayerRva          = 0x527F5C0;
++constexpr std::uintptr_t kLocalPlayerTableRva       = 0x98C15A0;
++constexpr std::uintptr_t kLocalPlayerPtrRva         = 0xA02DFD0;
++constexpr std::uintptr_t kPlayerPedGlobalRva        = 0xAB56E38;
++constexpr std::uintptr_t kProcessTasksRva           = 0x2DB5BC0;
++constexpr std::uintptr_t kPedInputUpdateRva         = 0x04D8000;
++constexpr std::uintptr_t kMotionTickPreConsumeRva   = 0x0DA39A0;
++constexpr std::uintptr_t kGetPedMotionDataRva       = 0x4D9F7C0;
++constexpr std::uintptr_t kSetDesiredMoveBlendRva    = 0x09C7A00;
++constexpr std::uintptr_t kMakeMotionHeadingRva      = 0x4E2D0F0;
++constexpr std::uintptr_t kSetDesiredFacingRva       = 0x4E2C700;
++constexpr std::uintptr_t kSetDesiredMoveHdgRva      = 0x4E2DD40;
++constexpr std::uintptr_t kCanSetStanceRva           = 0x077BC60;
++constexpr std::uintptr_t kSetDesiredStanceRva       = 0x077BBF0;
++constexpr std::uintptr_t kReqStanceTransRva         = 0x0A00F00;
++constexpr std::uintptr_t kMarkStanceDirtyRva        = 0x095CE60;
++constexpr std::uintptr_t kGetJumpCompRva            = 0x05295A0;
++constexpr std::uintptr_t kGetJumpVariantRva         = 0x52DD5F0;
++constexpr std::uintptr_t kRequestJumpRva            = 0x40D8EE0;
++constexpr std::uintptr_t kCheckJumpOrClimbRva       = 0x0BC11E0;
++constexpr std::uintptr_t kCheckClimbRva             = 0x0BC14A0;
++constexpr std::uintptr_t kDispatchClimbRva          = 0x40E04E0;
++constexpr std::uintptr_t kPlayerPedIdWrapRva        = 0x4504480;
++constexpr std::uintptr_t kGetPlayerPedWrapRva       = 0x45013E0;
++constexpr std::uintptr_t kGetPlayersLastVehWrapRva  = 0x4501530;
++constexpr std::uintptr_t kGetPlayersLastVehBWrapRva = 0x4A83E40;
++constexpr std::uintptr_t kDoesPlayerVehRadioWrapRva = 0x4BF3610;
++constexpr std::uintptr_t kGetPedVehCompRva          = 0x4DD7540;
++constexpr std::uintptr_t kGetVehRadioCapRva         = 0x5123680;
++constexpr std::uintptr_t kEntityMakeRefRva          = 0x02A6520;
++constexpr std::uintptr_t kHudSingletonPtrRva        = 0x74FC260;
 +
 +constexpr std::uint64_t kMaxStaleMs = 350ull;
 +constexpr std::size_t kControlSize = 0x38C0;
@@ -580,29 +594,66 @@ index 0000000..00d0753
 +              offsetof(NativeJumpArgs, extra) == 0x30 &&
 +              sizeof(NativeJumpArgs) == 0x40);
 +
-+using EntityResolveFn      = void* (*)(const std::uint64_t* ref);
-+using IsLocalPlayerFn      = std::uint8_t (*)(void* ped, std::uint8_t a2, std::uint8_t a3, std::uint8_t a4);
-+using ProcessTasksFn       = std::uint8_t (*)(void* pedIntel, std::uint8_t flag);
-+using PedInputUpdateFn     = void (*)(void* inputComp);
-+using GetPedMotionDataFn   = std::uint8_t* (*)(std::uint32_t entityId);
-+using GetJumpCompFn        = std::uint8_t* (*)(std::uint32_t entityId);
-+using GetJumpVariantFn     = std::uint8_t (*)(std::uint32_t entityId, int a2);
-+using RequestJumpFn        = std::uint8_t (*)(void* jumpCompPlus10, NativeJumpArgs* args, std::uint32_t* flags);
-+using CheckJumpOrClimbFn   = std::uint8_t (*)(void* ped, std::uint8_t variantBool);
-+using CheckClimbFn         = void (*)(void* jumpCompPlus10, NativeJumpArgs* args);
-+using DispatchClimbFn      = std::uint8_t (*)(std::uint32_t entityId, std::uint16_t bits);
-+using NativeWrapFn         = void (*)(void* nativeCtx);
-+using EntityMakeRefInnerFn = void (*)(void* obj, std::uint64_t* outRef, std::uint32_t kind);
++// Layout passed to 0x4E2D0F0 / 0x4E2C700 / 0x4E2DD40 (verified in 0x108280C & 0x0DF6DA2).
++struct alignas(16) MotionHeadingArgs {
++    float q[4]{};
++    float rate = 0.0f;
++    float weight = 0.5f;
++    std::uint8_t mode = 2u;
++    std::uint8_t pad[7]{};
++};
++static_assert(offsetof(MotionHeadingArgs, rate) == 0x10 &&
++              offsetof(MotionHeadingArgs, weight) == 0x14 &&
++              offsetof(MotionHeadingArgs, mode) == 0x18);
++
++using EntityResolveFn         = void* (*)(const std::uint64_t* ref);
++using IsLocalPlayerFn         = std::uint8_t (*)(void* ped, std::uint8_t a2, std::uint8_t a3, std::uint8_t a4);
++using ProcessTasksFn          = std::uint8_t (*)(void* pedIntel, std::uint8_t flag);
++using PedInputUpdateFn        = void (*)(void* inputComp);
++using MotionTickPreConsumeFn  = void (*)(void* motionData, std::uint8_t flag);
++using GetPedMotionDataFn      = std::uint8_t* (*)(std::uint32_t entityId);
++using SetDesiredMoveBlendFn   = void (*)(void* motionDataPlus14B0, float desiredBlend);
++using MakeMotionHeadingFn     = void (*)(MotionHeadingArgs* out, float headingRad);
++using SetDesiredFacingFn      = void (*)(void* motionData, const MotionHeadingArgs* h);
++using SetDesiredMoveHdgFn     = void (*)(void* motionData, const MotionHeadingArgs* h);
++using CanSetStanceFn          = std::uint8_t (*)(void* motionData, std::int32_t desiredStance);
++using SetDesiredStanceFn      = void (*)(void* motionData, std::int32_t desiredStance);
++using ReqStanceTransFn        = void (*)(void* motionData, std::int32_t desiredStance, std::uint8_t immediate, std::int32_t reason);
++using MarkStanceDirtyFn       = void (*)(void* motionData);
++using GetPedVehCompFn         = std::uint8_t* (*)(std::uint32_t entityId);
++using GetVehRadioCapFn        = std::uint8_t (*)(void* veh);
++using GetJumpCompFn           = std::uint8_t* (*)(std::uint32_t entityId);
++using GetJumpVariantFn        = std::uint8_t (*)(std::uint32_t entityId, int a2);
++using RequestJumpFn           = std::uint8_t (*)(void* jumpCompPlus10, NativeJumpArgs* args, std::uint32_t* flags);
++using CheckJumpOrClimbFn      = std::uint8_t (*)(void* ped, std::uint8_t variantBool);
++using CheckClimbFn            = void (*)(void* jumpCompPlus10, NativeJumpArgs* args);
++using DispatchClimbFn         = std::uint8_t (*)(std::uint32_t entityId, std::uint16_t bits);
++using NativeWrapFn            = void (*)(void* nativeCtx);
++using EntityMakeRefInnerFn    = void (*)(void* obj, std::uint64_t* outRef, std::uint32_t kind);
 +
 +inline std::uintptr_t imageBase = 0;
 +inline EntityResolveFn entityResolveFn = nullptr;
 +inline IsLocalPlayerFn originalIsLocalPlayer = nullptr;
 +inline ProcessTasksFn originalProcessTasks = nullptr;
 +inline PedInputUpdateFn originalPedInputUpdate = nullptr;
++inline MotionTickPreConsumeFn originalMotionTickPreConsume = nullptr;
 +inline NativeWrapFn originalPlayerPedIdWrap = nullptr;
 +inline NativeWrapFn originalGetPlayerPedWrap = nullptr;
++inline NativeWrapFn originalGetPlayersLastVehWrap = nullptr;
++inline NativeWrapFn originalGetPlayersLastVehBWrap = nullptr;
++inline NativeWrapFn originalDoesPlayerVehRadioWrap = nullptr;
 +inline EntityMakeRefInnerFn entityMakeRefInner = nullptr;
 +inline GetPedMotionDataFn getPedMotionData = nullptr;
++inline SetDesiredMoveBlendFn setDesiredMoveBlend = nullptr;
++inline MakeMotionHeadingFn makeMotionHeading = nullptr;
++inline SetDesiredFacingFn setDesiredFacing = nullptr;
++inline SetDesiredMoveHdgFn setDesiredMoveHeading = nullptr;
++inline CanSetStanceFn canSetStance = nullptr;
++inline SetDesiredStanceFn setDesiredStance = nullptr;
++inline ReqStanceTransFn reqStanceTrans = nullptr;
++inline MarkStanceDirtyFn markStanceDirty = nullptr;
++inline GetPedVehCompFn getPedVehComp = nullptr;
++inline GetVehRadioCapFn getVehRadioCap = nullptr;
 +inline GetJumpCompFn getJumpComp = nullptr;
 +inline GetJumpVariantFn getJumpVariant = nullptr;
 +inline RequestJumpFn requestJump = nullptr;
@@ -616,16 +667,19 @@ index 0000000..00d0753
 +inline CoopPedControl activeCtrl{};
 +inline std::uint64_t lastPublishMs = 0;
 +inline std::atomic<void*> activePedFast{nullptr};
-+inline std::atomic<bool> activeCrouchFast{false};
 +inline void* focusPedPtr = nullptr;
 +inline std::uint64_t lastFocusMs = 0;
 +inline std::atomic<void*> focusPedFast{nullptr};
 +inline std::atomic<bool> observedProcessTasks{false};
++inline std::atomic<bool> observedDirectMotion{false};
++inline std::atomic<bool> observedSmoothStance{false};
 +inline std::atomic<bool> observedJumpDispatch{false};
 +inline std::atomic<bool> observedClimbDispatch{false};
 +inline std::atomic<bool> observedFocusRedirect{false};
 +inline bool hooksInstalled = false;
++inline bool motionHookInstalled = false;
 +inline bool focusHooksInstalled = false;
++inline bool vehFocusHooksInstalled = false;
 +
 +inline alignas(16) std::uint8_t g_p2ControlBuf[kControlSize]{};
 +inline VirtualActionEntry g_p2Entries[kNumVirtualActions]{};
@@ -728,7 +782,6 @@ index 0000000..00d0753
 +    activeCtrl = {};
 +    lastPublishMs = 0;
 +    activePedFast.store(nullptr, std::memory_order_release);
-+    activeCrouchFast.store(false, std::memory_order_release);
 +    ResetVirtualActions();
 +}
 +
@@ -791,6 +844,16 @@ index 0000000..00d0753
 +    }
 +}
 +
++inline void* SehReadPedFromMotionData(const void* motionData) {
++    __try {
++        if (!motionData) return nullptr;
++        const auto raw = *reinterpret_cast<const std::uintptr_t*>(static_cast<const std::byte*>(motionData) + 8);
++        return reinterpret_cast<void*>(raw & ~static_cast<std::uintptr_t>(0xFull));
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return nullptr;
++    }
++}
++
 +inline void SehWriteDesiredHeadingForJump(std::uint32_t entityId, float headingRad) {
 +    __try {
 +        if (!getPedMotionData || !std::isfinite(headingRad)) return;
@@ -801,16 +864,98 @@ index 0000000..00d0753
 +    }
 +}
 +
-+inline void SehSyncNativeCrouch(std::uint32_t entityId, bool crouched) {
++// Smooth 1:1 native stance transition via GTA VI's CPedMotionData stance pipeline:
++// 0x0A00F00 (MoVE param 0x4DCE2F16 + taskMotion flag 0x48A) -> 0x077BBF0 (desiredStance +0x18)
++// -> 0x095CE60 (dirty +0x1400=1) -> engine UpdateStance 0x077BD00 fires smooth MoVE 0x33B47841.
++// Never overwrites currentStance (+0x14) directly so stand<->crouch always animates smoothly.
++inline void SehApplySmoothStance(std::uint8_t* md, std::int32_t wantStance) {
 +    __try {
-+        if (!getPedMotionData || !entityId) return;
-+        std::uint8_t* md = getPedMotionData(entityId);
-+        if (!md) return;
-+        // Verified in 0x1B7A192 / 0x1B7A4CB: CPedMotionData+0x14 (current) and +0x18 (desired) stance enum (1=crouch).
-+        const std::int32_t stance = crouched ? 1 : 0;
-+        *reinterpret_cast<std::int32_t*>(md + 0x14) = stance;
-+        *reinterpret_cast<std::int32_t*>(md + 0x18) = stance;
++        if (!md || !canSetStance || !setDesiredStance || !reqStanceTrans || !markStanceDirty) return;
++        const std::int32_t curStance = *reinterpret_cast<const std::int32_t*>(md + 0x14);
++        const std::int32_t curDesired = *reinterpret_cast<const std::int32_t*>(md + 0x18);
++        const std::uint8_t transitioning = md[0x40];
++        if (wantStance == curStance && wantStance == curDesired) return;
++        if (canSetStance(md, wantStance) == 0u) return;
++        if (wantStance != curDesired) {
++            reqStanceTrans(md, wantStance, 0u, 0);
++            setDesiredStance(md, wantStance);
++            if (!observedSmoothStance.exchange(true, std::memory_order_relaxed)) {
++                SHVI_LOG("coop ped: 1:1 native smooth stance transition triggered (cur=%d -> desired=%d)",
++                         curStance, wantStance);
++            }
++        }
++        if (wantStance != curStance && transitioning == 0u) {
++            md[0x41] = 0u; // forceImmediateStance = false (smooth transition, never snap)
++            markStanceDirty(md);
++        }
 +    } __except (EXCEPTION_EXECUTE_HANDLER) {
++    }
++}
++
++inline std::int32_t SehQueryStanceBits(std::uint32_t entityId) {
++    __try {
++        if (!getPedMotionData || !entityId) return 0;
++        const std::uint8_t* md = getPedMotionData(entityId);
++        if (!md) return 0;
++        const std::int32_t curStance = *reinterpret_cast<const std::int32_t*>(md + 0x14);
++        const std::int32_t curDesired = *reinterpret_cast<const std::int32_t*>(md + 0x18);
++        std::int32_t bits = 0;
++        if (curStance == 1 || curDesired == 1) bits |= kCoopPedCrouched;
++        if (md[0x40] != 0u || curStance != curDesired) bits |= kCoopPedStanceBusy;
++        return bits;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return 0;
++    }
++}
++
++// Direct 1:1 native locomotion injection (verified in 0x108280C & 0x0DF6B17..0x0DF6EF5):
++// Feeds CPedMotionData desired move blend (0x09C7A00), desired facing (0x4E2C700),
++// and desired move heading (0x4E2DD40) directly with zero AI movement tasks.
++inline void SehApplyDirectLocomotion(std::uint8_t* md, const CoopPedControl& ctrl) {
++    __try {
++        if (!md || !setDesiredMoveBlend || !makeMotionHeading || !setDesiredFacing || !setDesiredMoveHeading) return;
++        const float blend = ClampAxis(ctrl.desiredBlend, 0.0f, 3.0f);
++        if ((ctrl.flags & kCoopPedFlagMoving) != 0u && blend > 0.01f && std::isfinite(ctrl.desiredHeading)) {
++            MotionHeadingArgs h{};
++            h.rate = 0.0f;
++            h.weight = 0.5f;
++            h.mode = 2u;
++            makeMotionHeading(&h, ctrl.desiredHeading);
++            setDesiredFacing(md, &h);
++
++            MotionHeadingArgs h2{};
++            h2.rate = 0.0f;
++            h2.weight = 0.5f;
++            h2.mode = 2u;
++            makeMotionHeading(&h2, ctrl.desiredHeading);
++            setDesiredMoveHeading(md, &h2);
++        }
++        setDesiredMoveBlend(md + 0x14B0, blend);
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++    }
++}
++
++inline void* SehGetPedVehicle(void* ped, bool allowLast) {
++    __try {
++        if (!ped || !getPedVehComp) return nullptr;
++        const std::uint32_t entityId = *reinterpret_cast<const std::uint32_t*>(static_cast<const std::byte*>(ped) + 0x9C);
++        if (!entityId) return nullptr;
++        std::uint8_t* comp = getPedVehComp(entityId);
++        if (!comp) return nullptr;
++        void* curVeh = *reinterpret_cast<void* const*>(comp + 0x898);
++        if ((comp[0x10] & 0x20u) != 0u && curVeh) return curVeh;
++        if (allowLast) return *reinterpret_cast<void* const*>(comp + 0x8A8);
++        return nullptr;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return nullptr;
++    }
++}
++
++inline bool SehVehHasRadio(void* veh) {
++    __try {
++        return (veh && getVehRadioCap) ? (getVehRadioCap(veh) != 0u) : false;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        return false;
 +    }
 +}
 +
@@ -871,10 +1016,11 @@ index 0000000..00d0753
 +    }
 +}
 +
-+inline bool ResolveActivePed(void* ped, std::uint32_t* outId) {
++inline bool ResolveActivePed(void* ped, std::uint32_t* outId, CoopPedControl* outCtrl = nullptr) {
 +    if (!ped || ped != activePedFast.load(std::memory_order_acquire)) return false;
 +    bool stale = false;
 +    std::uint32_t id = 0;
++    CoopPedControl ctrlCopy{};
 +    AcquireSRWLockShared(&stateLock);
 +    if (activePedPtr == ped) {
 +        const std::uint64_t nowMs = GetTickCount64();
@@ -882,6 +1028,7 @@ index 0000000..00d0753
 +            stale = true;
 +        } else {
 +            id = activePedId;
++            if (outCtrl) ctrlCopy = activeCtrl;
 +        }
 +    }
 +    ReleaseSRWLockShared(&stateLock);
@@ -898,7 +1045,25 @@ index 0000000..00d0753
 +    }
 +    if (!id) return false;
 +    if (outId) *outId = id;
++    if (outCtrl) *outCtrl = ctrlCopy;
 +    return true;
++}
++
++void MotionTickPreConsumeDetour(void* motionData, std::uint8_t flag) {
++    originalMotionTickPreConsume(motionData, flag);
++    void* ped = SehReadPedFromMotionData(motionData);
++    std::uint32_t pedId = 0;
++    CoopPedControl ctrl{};
++    if (!ResolveActivePed(ped, &pedId, &ctrl)) return;
++    auto* md = static_cast<std::uint8_t*>(motionData);
++    const std::int32_t wantStance = (ctrl.flags & kCoopPedFlagCrouch) ? 1 : 0;
++    SehApplySmoothStance(md, wantStance);
++    if ((ctrl.flags & kCoopPedFlagDriveMotion) != 0u) {
++        if (!observedDirectMotion.exchange(true, std::memory_order_relaxed)) {
++            SHVI_LOG("coop ped: 1:1 native on-foot locomotion active (ped=%p id=%u)", ped, pedId);
++        }
++        SehApplyDirectLocomotion(md, ctrl);
++    }
 +}
 +
 +std::uint8_t IsLocalPlayerDetour(void* ped, std::uint8_t a2, std::uint8_t a3, std::uint8_t a4) {
@@ -929,12 +1094,8 @@ index 0000000..00d0753
 +        if (!observedProcessTasks.exchange(true, std::memory_order_relaxed)) {
 +            SHVI_LOG("coop ped: direct 1:1 ped task spoofing active (ped=%p id=%u)", ped, pedId);
 +        }
-+        const bool holdCrouch = activeCrouchFast.load(std::memory_order_acquire);
-+        if (holdCrouch) SehSyncNativeCrouch(pedId, true);
 +        PedSpoofGuard guard(ped, g_p2ControlBuf);
-+        const std::uint8_t ret = originalProcessTasks(pedIntel, flag);
-+        if (holdCrouch) SehSyncNativeCrouch(pedId, true);
-+        return ret;
++        return originalProcessTasks(pedIntel, flag);
 +    }
 +    return originalProcessTasks(pedIntel, flag);
 +}
@@ -1026,6 +1187,46 @@ index 0000000..00d0753
 +    }
 +}
 +
++void GetPlayersLastVehWrapDetour(void* nativeCtx) {
++    originalGetPlayersLastVehWrap(nativeCtx);
++    void* ped = ResolveActiveFocusPed();
++    if (!ped) return;
++    std::uint64_t* retOut = nullptr;
++    if (!SehReadNativeCtx(nativeCtx, false, &retOut)) return;
++    void* veh = SehGetPedVehicle(ped, true);
++    if (veh) {
++        SehMakeRef(veh, retOut);
++    } else {
++        retOut[0] = 0;
++        retOut[1] = 0;
++    }
++}
++
++void GetPlayersLastVehBWrapDetour(void* nativeCtx) {
++    originalGetPlayersLastVehBWrap(nativeCtx);
++    void* ped = ResolveActiveFocusPed();
++    if (!ped) return;
++    std::uint64_t* retOut = nullptr;
++    if (!SehReadNativeCtx(nativeCtx, false, &retOut)) return;
++    void* veh = SehGetPedVehicle(ped, true);
++    if (veh) {
++        SehMakeRef(veh, retOut);
++    } else {
++        retOut[0] = 0;
++        retOut[1] = 0;
++    }
++}
++
++void DoesPlayerVehRadioWrapDetour(void* nativeCtx) {
++    originalDoesPlayerVehRadioWrap(nativeCtx);
++    void* ped = ResolveActiveFocusPed();
++    if (!ped) return;
++    std::uint64_t* retOut = nullptr;
++    if (!SehReadNativeCtx(nativeCtx, false, &retOut)) return;
++    void* veh = SehGetPedVehicle(ped, false);
++    retOut[0] = SehVehHasRadio(veh) ? 1ull : 0ull;
++}
++
 +std::int32_t PublishInteractFocus(const CoopInteractFocus* input) {
 +    if (!focusHooksInstalled || !input || !input->enabled || (!input->pedLo && !input->pedHi)) {
 +        ClearFocus();
@@ -1100,7 +1301,6 @@ index 0000000..00d0753
 +    clean.desiredBlend = ClampAxis(clean.desiredBlend, 0.0f, 3.0f);
 +    clean.enabled = 1u;
 +
-+    const bool prevCrouch = activeCrouchFast.load(std::memory_order_relaxed);
 +    const bool wantCrouch = (clean.flags & kCoopPedFlagCrouch) != 0u;
 +
 +    AcquireSRWLockExclusive(&stateLock);
@@ -1120,15 +1320,10 @@ index 0000000..00d0753
 +    activePedId = entityId;
 +    activeCtrl = clean;
 +    lastPublishMs = GetTickCount64();
-+    activeCrouchFast.store(wantCrouch, std::memory_order_release);
 +    activePedFast.store(ped, std::memory_order_release);
 +    ReleaseSRWLockExclusive(&stateLock);
 +
-+    if (wantCrouch || prevCrouch) {
-+        SehSyncNativeCrouch(entityId, wantCrouch);
-+    }
-+
-+    std::int32_t result = kCoopPedApplied;
++    std::int32_t result = kCoopPedApplied | SehQueryStanceBits(entityId);
 +
 +    if (clean.jumpPulse) {
 +        PedSpoofGuard pguard(ped, g_p2ControlBuf);
@@ -1238,9 +1433,63 @@ index 0000000..00d0753
 +    table.Bind<std::int32_t()>(EngineHash("VI_COOP_P1_HUD_HIDDEN"), &QueryP1HudHidden);
 +    SHVI_LOG("coop ped: direct 1:1 on-foot ped control hooks installed");
 +
++    // 1:1 native on-foot locomotion & smooth stance pipeline (replaces AI movement tasks & posture snaps).
++    constexpr std::uint8_t motionPrePrefix[]{0x41, 0x57, 0x41, 0x56, 0x41, 0x54,
++                                             0x56, 0x57, 0x55, 0x53, 0x48, 0x83};
++    constexpr std::uint8_t setBlendPrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x48,
++                                            0x48, 0x8D, 0x7C, 0x24, 0x38, 0x48};
++    constexpr std::uint8_t makeHdgPrefix[]{0x48, 0x81, 0xEC, 0x98, 0x00, 0x00,
++                                           0x00, 0xC5, 0x78, 0x29, 0x9C, 0x24};
++    constexpr std::uint8_t setFacingPrefix[]{0x48, 0x81, 0xC1, 0xB0, 0x14, 0x00,
++                                             0x00, 0xE9, 0x04, 0x00, 0x00, 0x00};
++    constexpr std::uint8_t setMoveHdgPrefix[]{0x41, 0x56, 0x56, 0x57, 0x55, 0x53,
++                                              0x48, 0x81, 0xEC, 0x00, 0x01, 0x00};
++    constexpr std::uint8_t canStancePrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x28,
++                                             0x8B, 0x41, 0x14, 0x40, 0xB6, 0x01};
++    constexpr std::uint8_t setStancePrefix[]{0x48, 0x83, 0xC1, 0x10, 0xE9, 0x07,
++                                             0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC};
++    constexpr std::uint8_t reqStancePrefix[]{0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
++                                             0xEC, 0x28, 0x44, 0x89, 0xCD, 0x44};
++    constexpr std::uint8_t markDirtyPrefix[]{0xC6, 0x81, 0x00, 0x14, 0x00, 0x00,
++                                             0x01, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC};
++    if (matches(kMotionTickPreConsumeRva, motionPrePrefix) &&
++        matches(kSetDesiredMoveBlendRva, setBlendPrefix) &&
++        matches(kMakeMotionHeadingRva, makeHdgPrefix) &&
++        matches(kSetDesiredFacingRva, setFacingPrefix) &&
++        matches(kSetDesiredMoveHdgRva, setMoveHdgPrefix) &&
++        matches(kCanSetStanceRva, canStancePrefix) &&
++        matches(kSetDesiredStanceRva, setStancePrefix) &&
++        matches(kReqStanceTransRva, reqStancePrefix) &&
++        matches(kMarkStanceDirtyRva, markDirtyPrefix)) {
++        setDesiredMoveBlend   = reinterpret_cast<SetDesiredMoveBlendFn>(base + kSetDesiredMoveBlendRva);
++        makeMotionHeading     = reinterpret_cast<MakeMotionHeadingFn>(base + kMakeMotionHeadingRva);
++        setDesiredFacing      = reinterpret_cast<SetDesiredFacingFn>(base + kSetDesiredFacingRva);
++        setDesiredMoveHeading = reinterpret_cast<SetDesiredMoveHdgFn>(base + kSetDesiredMoveHdgRva);
++        canSetStance          = reinterpret_cast<CanSetStanceFn>(base + kCanSetStanceRva);
++        setDesiredStance      = reinterpret_cast<SetDesiredStanceFn>(base + kSetDesiredStanceRva);
++        reqStanceTrans        = reinterpret_cast<ReqStanceTransFn>(base + kReqStanceTransRva);
++        markStanceDirty       = reinterpret_cast<MarkStanceDirtyFn>(base + kMarkStanceDirtyRva);
++        auto mStatus = createHook(kMotionTickPreConsumeRva, &MotionTickPreConsumeDetour, originalMotionTickPreConsume);
++        if (mStatus == MH_OK) mStatus = MH_QueueEnableHook(reinterpret_cast<void*>(base + kMotionTickPreConsumeRva));
++        if (mStatus == MH_OK) mStatus = MH_ApplyQueued();
++        if (mStatus == MH_OK) {
++            motionHookInstalled = true;
++            SHVI_LOG("coop ped: 1:1 native motion & smooth stance hook installed");
++        } else {
++            MH_QueueDisableHook(reinterpret_cast<void*>(base + kMotionTickPreConsumeRva));
++            MH_ApplyQueued();
++        }
++    }
++
 +    // Scoped interaction focus hooks for native vehicle menu & trunk storage on P2.
 +    constexpr std::uint8_t nativeWrapPrefix[]{0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
 +                                              0x30, 0x83, 0x79, 0x10, 0x00, 0x48};
++    constexpr std::uint8_t radioWrapPrefix[]{0x56, 0x57, 0x48, 0x83, 0xEC, 0x28,
++                                             0x83, 0x79, 0x10, 0x00, 0x48, 0x89};
++    constexpr std::uint8_t getPedVehCompPrefix[]{0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E,
++                                                 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00};
++    constexpr std::uint8_t getVehRadioCapPrefix[]{0x48, 0x83, 0xEC, 0x28, 0x48, 0x85,
++                                                  0xC9, 0x74, 0x33, 0x8B, 0x89, 0x9C};
 +    if (matches(kPlayerPedIdWrapRva, nativeWrapPrefix) &&
 +        matches(kGetPlayerPedWrapRva, nativeWrapPrefix)) {
 +        entityMakeRefInner = reinterpret_cast<EntityMakeRefInnerFn>(base + kEntityMakeRefRva);
@@ -1253,6 +1502,31 @@ index 0000000..00d0753
 +            focusHooksInstalled = true;
 +            table.Bind<std::int32_t(const CoopInteractFocus*)>(EngineHash("VI_COOP_INTERACT_FOCUS"), &PublishInteractFocus);
 +            SHVI_LOG("coop ped: scoped script interact focus hooks installed");
++
++            if (matches(kGetPedVehCompRva, getPedVehCompPrefix) &&
++                matches(kGetVehRadioCapRva, getVehRadioCapPrefix) &&
++                matches(kGetPlayersLastVehWrapRva, nativeWrapPrefix) &&
++                matches(kGetPlayersLastVehBWrapRva, nativeWrapPrefix) &&
++                matches(kDoesPlayerVehRadioWrapRva, radioWrapPrefix)) {
++                getPedVehComp = reinterpret_cast<GetPedVehCompFn>(base + kGetPedVehCompRva);
++                getVehRadioCap = reinterpret_cast<GetVehRadioCapFn>(base + kGetVehRadioCapRva);
++                auto vStatus = createHook(kGetPlayersLastVehWrapRva, &GetPlayersLastVehWrapDetour, originalGetPlayersLastVehWrap);
++                if (vStatus == MH_OK) vStatus = createHook(kGetPlayersLastVehBWrapRva, &GetPlayersLastVehBWrapDetour, originalGetPlayersLastVehBWrap);
++                if (vStatus == MH_OK) vStatus = createHook(kDoesPlayerVehRadioWrapRva, &DoesPlayerVehRadioWrapDetour, originalDoesPlayerVehRadioWrap);
++                if (vStatus == MH_OK) vStatus = MH_QueueEnableHook(reinterpret_cast<void*>(base + kGetPlayersLastVehWrapRva));
++                if (vStatus == MH_OK) vStatus = MH_QueueEnableHook(reinterpret_cast<void*>(base + kGetPlayersLastVehBWrapRva));
++                if (vStatus == MH_OK) vStatus = MH_QueueEnableHook(reinterpret_cast<void*>(base + kDoesPlayerVehRadioWrapRva));
++                if (vStatus == MH_OK) vStatus = MH_ApplyQueued();
++                if (vStatus == MH_OK) {
++                    vehFocusHooksInstalled = true;
++                    SHVI_LOG("coop ped: scoped vehicle menu/radio focus hooks installed");
++                } else {
++                    for (const auto rva : {kGetPlayersLastVehWrapRva, kGetPlayersLastVehBWrapRva, kDoesPlayerVehRadioWrapRva}) {
++                        MH_QueueDisableHook(reinterpret_cast<void*>(base + rva));
++                    }
++                    MH_ApplyQueued();
++                }
++            }
 +        } else {
 +            MH_QueueDisableHook(reinterpret_cast<void*>(base + kPlayerPedIdWrapRva));
 +            MH_QueueDisableHook(reinterpret_cast<void*>(base + kGetPlayerPedWrapRva));
@@ -1263,12 +1537,17 @@ index 0000000..00d0753
 +
 +void Disable() {
 +    hooksInstalled = false;
++    motionHookInstalled = false;
 +    focusHooksInstalled = false;
++    vehFocusHooksInstalled = false;
 +    ClearActive();
 +    ClearFocus();
 +    if (!imageBase) return;
 +    for (const auto rva : {kIsLocalPlayerRva, kProcessTasksRva, kPedInputUpdateRva,
-+                           kPlayerPedIdWrapRva, kGetPlayerPedWrapRva}) {
++                           kMotionTickPreConsumeRva,
++                           kPlayerPedIdWrapRva, kGetPlayerPedWrapRva,
++                           kGetPlayersLastVehWrapRva, kGetPlayersLastVehBWrapRva,
++                           kDoesPlayerVehRadioWrapRva}) {
 +        MH_QueueDisableHook(reinterpret_cast<void*>(imageBase + rva));
 +    }
 +    MH_ApplyQueued();
@@ -1277,10 +1556,10 @@ index 0000000..00d0753
 +} // namespace coop_ped
 diff --git a/src/games/gta6/coop_ped_view.h b/src/games/gta6/coop_ped_view.h
 new file mode 100644
-index 0000000..cd4eb6e
+index 0000000..e1f7a35
 --- /dev/null
 +++ b/src/games/gta6/coop_ped_view.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +#pragma once
 +#include <cstdint>
 +
@@ -1310,6 +1589,8 @@ index 0000000..cd4eb6e
 +inline constexpr std::int32_t kCoopPedUnbound      = 0;
 +inline constexpr std::int32_t kCoopPedApplied      = 1;
 +inline constexpr std::int32_t kCoopPedJumpAccepted = 2; // bit 1 set when jumpPulse succeeded
++inline constexpr std::int32_t kCoopPedCrouched     = 4; // bit 2 set when native CPedMotionData stance is crouched
++inline constexpr std::int32_t kCoopPedStanceBusy   = 8; // bit 3 set while smooth stand<->crouch transition is playing
 +
 +struct alignas(16) CoopInteractFocus {
 +    std::uint64_t pedLo;

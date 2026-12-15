@@ -2125,8 +2125,10 @@ std::optional<GuestMotion> guest_motion(const CloneInput& in,bool crouched,
         mag<=.08f || x*x+y*y<.00001f) return std::nullopt;
     const float strength=std::min(mag,1.f);
     const bool run=in.sprint && !in.walk && !crouched && strength>.25f;
-    const float rate=(crouched ? .76f : in.walk ? .8f : 1.f)*(.56f+.44f*strength);
-    return GuestMotion{wrap_rad(std::atan2(-x,y)),run ? 2.2f : crouched ? .75f : .45f+.55f*strength,rate};
+    // Direct 1:1 CPedMotionData desired move blend: smooth analog walk/crouch (0.25..1.0)
+    // and full native sprint (3.0) with natural animation rate (1.0).
+    const float blend = run ? 3.0f : (crouched ? (0.25f + 0.75f * strength) : (0.25f + 0.75f * strength));
+    return GuestMotion{wrap_rad(std::atan2(-x,y)), blend, 1.0f};
 }
 
 // Xbox build 1794606036 packs (x, y) in arg 2, z in arg 3, and (blend, timeBeforeTeleport)
@@ -3792,21 +3794,27 @@ void run(void*) {
                 if (choice >= 0) equip(c, choice ? guest.owned[choice-1] : 0,tNow);
                 if (c.wheel.open) { in.aim = in.fire = false; in.aimRight = in.aimUp = 0; }
             }
-            // Sample L3 even on frames consumed by aim, menus or vehicle control.
+            // Sample L3 and B crouch toggle BEFORE any early-continue branch so presses are never lost.
             // Keep a short 280ms stick-idle grace window so clicking L3 slightly before pushing
             // the stick or briefly recentering during a turn never drops sprint.
             const bool sprintEdge=in.sprint && !c.prevSprintBtn;
             c.prevSprintBtn=in.sprint;
             const float stickMag=std::hypot(in.moveFwd,in.moveRight);
-            if (inVeh || menuBlocksGameplay || c.wheel.open || in.crouchPressed || in.aim || in.fire) {
+            if (!inVeh && !menuBlocksGameplay && !c.wheel.open && !valid(c.targetVeh) &&
+                finite(cpos) && in.crouchPressed && !in.vehTogglePressed) {
+                c.crouched = !c.crouched;
+                c.wasCrouchedMoving = false;
+                in.crouchPressed = false; // consumed cleanly here so duo_interactions won't double-toggle
+            }
+            if (inVeh || menuBlocksGameplay || c.wheel.open || in.aim || in.fire) {
                 c.sprintLatched=false;
                 c.sprintIdleSinceMs=0;
             } else {
                 if (sprintEdge) {
                     if (c.crouched) {
+                        // Smoothly stand up via native CPedMotionData stance transition and enter sprint.
                         c.crouched=false;
                         c.wasCrouchedMoving=false;
-                        if (forcePosture) A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_idle"),false,0,false);
                         c.sprintLatched=true;
                     } else {
                         c.sprintLatched=!c.sprintLatched;
@@ -4155,9 +4163,7 @@ void run(void*) {
                     A::SET_ENTITY_HEADING(c.actor, aimHdg);
                 }
 
-                // Keep native crouch posture without calling TASK_DUCK (which fights movement).
-                if (c.crouched && forcePosture && stickMag<=.08f && !c.wasMoving && (in.crouchPressed || freshAim))
-                    A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_idle"),false,1,false);
+                // Native smooth crouch stance is driven 1:1 by CPedMotionData (never FORCE_PED_MOTION_STATE).
                 if (!c.crouched && hasAimWalkTask) {
                     const bool walking = stickMag > .08f;
                     Vec3 go = cpos;
@@ -4194,22 +4200,51 @@ void run(void*) {
             } else if (c.wasAiming) {
                 c.wasAiming = false;
                 c.lastAimLock = {};
-                // A moving guest receives its locomotion task below, without a one-frame stop.
-                if (stickMag<=.08f && !c.wasMoving) {
-                    if (c.crouched && forcePosture) A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_idle"),false,1,false);
-                    else if (c.crouched && canDuck) A::TASK_DUCK(c.actor, -1);
+                if (!hasDirectPedCtrl && stickMag<=.08f && !c.wasMoving) {
+                    if (c.crouched && canDuck) A::TASK_DUCK(c.actor, -1);
                     else if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
                 }
             }
 
             if (hasInfClip) A::SET_PED_INFINITE_AMMO_CLIP(c.actor, infiniteAmmo);
             const auto motion=guest_motion(in,c.crouched,camFx,camFy,camRx,camRy);
-            if (motion || c.wasMoving) {
-                // Do not interrupt traversal, falling or a native recovery animation.
-                if (!finite(cpos) || (checkAir && A::IS_ENTITY_IN_AIR(c.actor)) ||
-                    (hasIsRagdoll && A::IS_PED_RAGDOLL(c.actor)) ||
-                    (checkClimb && A::IS_PED_CLIMBING(c.actor)) || (checkVault && A::IS_PED_VAULTING(c.actor)) ||
-                    (checkSwim && A::IS_PED_SWIMMING(c.actor))) {
+            const bool traversalBusy = !finite(cpos) ||
+                (checkAir && A::IS_ENTITY_IN_AIR(c.actor)) ||
+                (hasIsRagdoll && A::IS_PED_RAGDOLL(c.actor)) ||
+                (checkClimb && A::IS_PED_CLIMBING(c.actor)) ||
+                (checkVault && A::IS_PED_VAULTING(c.actor)) ||
+                (checkSwim && A::IS_PED_SWIMMING(c.actor));
+            if (hasDirectPedCtrl) {
+                // Pure 1:1 native on-foot locomotion via CPedMotionData (0x0DA39A0 -> 0x09C7A00 / 0x4E2C700 / 0x4E2DD40).
+                // Zero AI movement tasks (no TASK_GO_STRAIGHT_TO_COORD, TASK_STAND_STILL, TASK_DUCK, FORCE_PED_MOTION_STATE).
+                if (traversalBusy) {
+                    c.wasMoving = false;
+                    c.wasCrouchedMoving = false;
+                    c.wasSprinting = false;
+                    publishDirectPed(false, false, c.walkHeading, 0.0f);
+                    continue;
+                }
+                if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, 3.0f);
+                if (motion) {
+                    const bool wantSprint = in.sprint && !c.crouched && motion->blend > 1.05f;
+                    const float targetBlend = wantSprint ? 3.0f : motion->blend;
+                    c.walkHeading = motion->heading;
+                    c.walkBlend = targetBlend;
+                    c.walkAt = tNow;
+                    c.wasMoving = true;
+                    c.wasCrouchedMoving = c.crouched;
+                    c.wasSprinting = wantSprint;
+                    publishDirectPed(true, false, motion->heading, targetBlend);
+                } else {
+                    c.wasMoving = false;
+                    c.wasCrouchedMoving = false;
+                    c.wasSprinting = false;
+                    c.walkBlend = 0.0f;
+                    publishDirectPed(true, false, c.walkHeading, 0.0f);
+                }
+            } else if (motion || c.wasMoving) {
+                // Legacy fallback only when native ScriptHookVI bridge is unavailable.
+                if (traversalBusy) {
                     c.wasMoving=false;
                     c.wasCrouchedMoving=false;
                     c.wasSprinting=false;
@@ -4219,23 +4254,14 @@ void run(void*) {
                     const bool wantSprint = in.sprint && !c.crouched && motion->blend > 1.05f;
                     const bool wantCrouchWalk = c.crouched;
                     const bool postureSwitch = (wantSprint != c.wasSprinting) || (wantCrouchWalk != c.wasCrouchedMoving);
-                    const bool enteringMotion = !c.wasMoving;
                     if (motion->refresh(c,tNow) || postureSwitch) {
                         const auto h=motion->heading;
                         const float reach=duo::walkLookahead(motion->blend);
                         const Vec3 destination{cpos.x-reach*std::sin(h),cpos.y+reach*std::cos(h),cpos.z};
                         if (hasMaxBlend)
                             A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, wantSprint ? 3.0f : 1.0f);
-                        // Use direct straight locomotion for both standing and crouched movement so navmesh
-                        // detours never snag P2 against curbs/props or reset crouch posture.
                         if (hasGoStraight) go_straight_to_coord(c.actor,destination,motion->blend,h);
                         else A::TASK_GO_TO_COORD_ANY_MEANS(c.actor,destination,motion->blend,Ref{},false,0,0.f);
-                        // Apply native persistent crouch motion state (arg4=1) ONLY on entering crouch-walk
-                        // or posture switch — never on every direction refresh — so the walk cycle never restarts.
-                        if (wantCrouchWalk && forcePosture && (postureSwitch || enteringMotion))
-                            A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_walk"),false,1,false);
-                        else if (!wantCrouchWalk && c.wasCrouchedMoving && forcePosture)
-                            A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_walk"),false,0,false);
                         c.walkHeading=h;
                         c.walkBlend=motion->blend;
                         c.walkAt=tNow;
@@ -4243,7 +4269,6 @@ void run(void*) {
                     if (hasDesHeading && !c.wasAiming) A::SET_PED_DESIRED_HEADING(c.actor,motion->heading);
                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor,motion->blend);
                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,motion->rate);
-                    publishDirectPed(false, false, motion->heading, wantSprint ? 3.0f : motion->blend);
                     c.wasMoving=true;
                     c.wasCrouchedMoving=wantCrouchWalk;
                     c.wasSprinting=wantSprint;
@@ -4251,19 +4276,13 @@ void run(void*) {
                     c.wasMoving=false;
                     c.wasCrouchedMoving=false;
                     c.wasSprinting=false;
-                    publishDirectPed(false, false, c.walkHeading, 0.0f);
                     if (hasMoveRate) A::SET_PED_MOVE_RATE_OVERRIDE(c.actor,1.f);
                     if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor,1.f);
                     if (hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(c.actor,0.f);
-                    if (c.crouched && forcePosture) {
-                        if (hasStand) A::TASK_STAND_STILL(c.actor,200);
-                        A::FORCE_PED_MOTION_STATE(c.actor,joaat("motionstate_crouch_idle"),false,1,false);
-                    } else if (c.crouched && canDuck) A::TASK_DUCK(c.actor,-1);
+                    if (c.crouched && canDuck) A::TASK_DUCK(c.actor,-1);
                     else if (hasStand) A::TASK_STAND_STILL(c.actor,200);
                     else if (hasClearTask) A::CLEAR_PED_TASKS(c.actor,false,false);
                 }
-            } else {
-                publishDirectPed(false, false, c.walkHeading, 0.0f);
             }
         }
 

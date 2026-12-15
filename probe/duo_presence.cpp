@@ -23,8 +23,9 @@ namespace duo_presence {
 namespace {
 
 constexpr wchar_t kWindowTitle[] = L"GTA VI PC";
+constexpr char kDefaultAppId[] = "1582193803677405236";
 constexpr char kDefaultImageUrl[] =
-    "https://raw.githubusercontent.com/ToxiCreep/My-only-vice/main/native/gta-vi-logo.png";
+    "https://cdn.discordapp.com/app-icons/1582193803677405236/ec013dbd37fd385780edf6bae5fb2529.png?size=512";
 
 struct BrandingWorker {
     HICON bigIcon = nullptr;
@@ -94,7 +95,7 @@ struct BrandingWorker {
 };
 
 struct DiscordConfig {
-    std::string appId;
+    std::string appId = kDefaultAppId;
     std::string imageKey = kDefaultImageUrl;
 };
 
@@ -253,6 +254,7 @@ private:
                     std::snprintf(
                         buf, sizeof(buf),
                         "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%lu,\"activity\":{"
+                        "\"type\":0,"
                         "\"timestamps\":{\"start\":%lld},"
                         "\"assets\":{\"large_image\":\"%s\",\"large_text\":\"GTA VI PC\"}"
                         "}},\"nonce\":\"duo-%u\"}",

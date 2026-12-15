@@ -27,6 +27,8 @@ struct alignas(16) CoopPedControl {
 inline constexpr std::int32_t kCoopPedUnbound      = 0;
 inline constexpr std::int32_t kCoopPedApplied      = 1;
 inline constexpr std::int32_t kCoopPedJumpAccepted = 2; // bit 1 set when jumpPulse succeeded
+inline constexpr std::int32_t kCoopPedCrouched     = 4; // bit 2 set when native CPedMotionData stance is crouched
+inline constexpr std::int32_t kCoopPedStanceBusy   = 8; // bit 3 set while smooth stand<->crouch transition is playing
 
 struct alignas(16) CoopInteractFocus {
     std::uint64_t pedLo;

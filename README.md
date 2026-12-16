@@ -1,6 +1,6 @@
 # GTA VI DUO 0.3.5
 
-Para Vodka 0.7.0 usa el [paquete de Mods](native/README.md) y la [guía de compilación nativa](native/BUILD.md). El launcher carga ScriptHookVI desde una carpeta externa. DUO se abre con F9.
+Para Vodka 0.7.0 usa el [paquete de Mods](native/README.md) y la [guía de compilación nativa](native/BUILD.md). El launcher carga ScriptHookVI desde una carpeta externa. DUO se abre con F12.
 
 ---
 

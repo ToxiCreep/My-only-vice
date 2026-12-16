@@ -12,7 +12,7 @@ El script genera proyectos en duo-build-native, compila el plugin, ejecuta CTest
 
 ## Prueba del HUD
 
-Instala duo-stats.png junto al .asi. Verifica los tres modos de F9, los avisos en la puerta y en la cajuela, y los subtítulos durante un diálogo. A 2560 × 1440 los centros de los tres iconos de P2 deben quedar en x = 60 e y = 211, 251 y 291. Comprueba el escalado al cambiar la resolución de salida y el modo DLSS. Revisa HudGeometry en duo_core.h, duo_hud.inl y guest_prompt.inl.
+Instala duo-stats.png junto al .asi. Verifica los tres modos de F12, los avisos en la puerta y en la cajuela, y los subtítulos durante un diálogo. A 2560 × 1440 los centros de los tres iconos de P2 deben quedar en x = 60 e y = 211, 251 y 291. Comprueba el escalado al cambiar la resolución de salida y el modo DLSS. Revisa HudGeometry en duo_core.h, duo_hud.inl y guest_prompt.inl.
 
 Comprueba los giros cortos, medios y completos en ambos sentidos. Comprueba los cuatro atajos del conductor y la ventanilla del pasajero sin cerrar la radio. Prueba subir y bajar por separado con cada jugador al volante y con un NPC. Una pulsación de abajo más Y debe cambiar la cajuela una sola vez y mantener al conductor en su asiento.
 

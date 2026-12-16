@@ -1,7 +1,7 @@
-// F9 only. The story actor is read-only during the request. No teleport,
+// F12 only. The story actor is read-only during the request. No teleport,
 // schedule change, character unlock or ownership claim on the original.
 if (partnerCall.active()) {
-    // F9 may close over the idle camera. Give the player time to return
+    // F12 may close over the idle camera. Give the player time to return
     // to gameplay and never press a menu button during a cinematic.
     const bool cameraBlocked=(hasCinematicView && A::IS_CINEMATIC_CAM_RENDERING()) ||
         (hasGameplayView && !coopCam.active && !A::IS_GAMEPLAY_CAM_RENDERING());

@@ -415,7 +415,7 @@ std::atomic<bool> g_reqStealSkin2{false};
 std::atomic<bool> g_reqStealSkin3{false};
 bool g_keyboardRegistered = false;
 
-constexpr std::uint32_t kVkF8 = 0x77u, kVkF9 = 0x78u;
+constexpr std::uint32_t kVkF8 = 0x77u, kVkF12 = 0x7Bu;
 
 struct CoopHotkey {
     std::uint32_t key;
@@ -431,7 +431,7 @@ CoopHotkey g_hotkeys[]{
     {'3', g_reqDelete, true},
     {'6', g_reqToggleCam, true},
     {kVkF8, g_reqToggleMenu, false},
-    {kVkF9, g_reqToggleMenu, false},
+    {kVkF12, g_reqToggleMenu, false},
     {'7', g_reqCycleDev1, true},
     {'8', g_reqCycleDev2, true},
     {'9', g_reqCycleDev3, true},
@@ -592,7 +592,7 @@ void log_pos(const char* label, Vec3 v) {
 }
 
 bool accepts_hotkey(std::uint32_t key) {
-    if (key == kVkF8 || key == kVkF9) return key == (coop_input::NativeMode() ? kVkF9 : kVkF8);
+    if (key == kVkF8 || key == kVkF12) return key == (coop_input::NativeMode() ? kVkF12 : kVkF8);
     return key == '6' || !g_menuAvailable.load();
 }
 
@@ -2119,7 +2119,7 @@ void run(void*) {
     const bool canSuppressMenuControls = has("UI_DISABLE_MENU_CONTROLS");
     const auto requestPedOwner = shvi_engine_hash("VI_COOP_REQUEST_PED_OWNER");
     const bool canWaitForPedOwner = api->native_exists(requestPedOwner);
-    api->log(menuAvailable ? (coop_input::NativeMode() ? "DUO native: F9" : "DUO: F8") :
+    api->log(menuAvailable ? (coop_input::NativeMode() ? "DUO native: F12" : "DUO: F8") :
                              "story_probe: in-game menu requires the ScriptHook overlay");
     for (const auto name : {"PLAYER_PED_ID", "GET_ENTITY_COORDS", "SET_ENTITY_COORDS",
             "GET_ENTITY_MODEL", "DOES_ENTITY_EXIST", "GET_PLAYER_INDEX", "IS_PLAYER_PLAYING",
@@ -3038,7 +3038,7 @@ void run(void*) {
                 g_menuOpen.store(menu.IsOpen());
                 if (menu.IsOpen()) {
                     if (canSuppressMenuControls && !menu.IsOnTestingPage()) shvi::vi::DisableMenuControls();
-                    shvi::ui::Submit(menuRenderer, menu.Layout());
+                    shvi::ui::Submit(menuRenderer, menu.Layout(hasAspect ? A::_GET_ASPECT_RATIO() : 16.f / 9.f, coop_input::NativeMode() ? "F12" : "F8"));
                 }
             }
         }

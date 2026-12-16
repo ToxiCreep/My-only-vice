@@ -134,7 +134,7 @@ struct PartnerCall {
     bool sending = false, unavailable = false;
     void begin(Time now, bool alreadyHere) {
         *this = {};
-        start = now + 350; // let F9 close and the confirm button go up
+        start = now + 350; // let F12 close and the confirm button go up
         until = now + 45000;
         sending = !alreadyHere;
     }

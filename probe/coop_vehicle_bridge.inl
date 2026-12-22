@@ -6,6 +6,11 @@ inline thread_local void* t_spoofControlPtr = nullptr;
 inline thread_local bool t_inPluginTick = false;
 } // namespace coop_spoof
 
+namespace coop_ped {
+bool IsScriptFocusPed(std::uint32_t entityId);
+bool IsActiveSpoofPedId(std::uint32_t entityId);
+}
+
 namespace coop_vehicle {
 
 constexpr std::uintptr_t kComputeVehCtrlRva   = 0x2CD640;
@@ -89,10 +94,10 @@ inline std::atomic<bool> observedApply{false};
 inline std::atomic<bool> observedBlock{false};
 inline bool hooksInstalled = false;
 
-inline alignas(16) std::uint8_t g_p2VehControlBuf[kVehControlSize]{};
-inline VehVirtualActionEntry g_p2VehEntries[kVehNumActions]{};
-inline VehVirtualHistoryEntry g_p2VehHistory[kVehNumActions]{};
-inline bool g_p2VehControlReady = false;
+alignas(16) inline thread_local std::uint8_t g_p2VehControlBuf[kVehControlSize]{};
+inline thread_local VehVirtualActionEntry g_p2VehEntries[kVehNumActions]{};
+inline thread_local VehVirtualHistoryEntry g_p2VehHistory[kVehNumActions]{};
+inline thread_local bool g_p2VehControlReady = false;
 
 inline thread_local bool t_inCoopWrite = false;
 inline thread_local std::uint32_t t_spoofDriverEntityId = 0;
@@ -197,7 +202,80 @@ inline bool SehMatchEntityId(const void* ped, std::uint32_t expectedId) {
     return SehReadEntityId(ped, &pedId) && pedId == expectedId;
 }
 
+
+// Private steering processor. The game owns ctrlComp and its processor list.
+// The processor's constructor takes the control component, not the vehicle.
+// Build 1794606036, 3D1EEBF..3D1EED7 and vtable 6511EC0, slot 4.
+struct NativeWheel {
+    alignas(16) unsigned char processor[0x100]{};
+    void* component=nullptr;
+    std::uint32_t driver=0;
+    std::uint64_t serial=0;
+};
+inline NativeWheel wheel;
+inline std::uint64_t driveSerial=1;
+inline SRWLOCK wheelLock=SRWLOCK_INIT;
+inline bool nativeWheelReady=false;
+inline std::atomic<void*> processedCar{nullptr};
+
+inline bool UpdateWheel(void* veh,void* component,std::uint32_t driver,std::uint64_t serial,float& bias) {
+    if(!nativeWheelReady || !driver || !component || !veh) return false;
+    std::uint32_t id=0;
+    if (!SehReadEntityId(veh,&id) || SehGetVehCtrlComp(getVehCtrlComp,id)!=component ||
+        !SehMatchEntityId(SehGetDriverPed(getDriverPed,id),driver)) return false;
+    auto seat=reinterpret_cast<unsigned char*(*)(std::uint32_t)>(imageBase+0x4EB3780)(id);
+    if(!seat || !SehMatchEntityId(reinterpret_cast<void*(*)(void*)>(imageBase+0x4EB37F0)(seat+0x40),driver))
+        return false;
+    if(!TryAcquireSRWLockExclusive(&wheelLock)) return false;
+    if (wheel.component!=component || wheel.driver!=driver || wheel.serial!=serial) {
+        wheel={};
+        reinterpret_cast<void*(*)(void*,void*)>(imageBase+0x381AEF0)(wheel.processor,component);
+        wheel.component=component;
+        wheel.driver=driver;
+        wheel.serial=serial;
+    }
+    reinterpret_cast<void(*)(void*,void*)>(imageBase+0x381B130)(wheel.processor,g_p2VehControlBuf);
+    // 5048621 reads the same unfiltered axis from the registered P1 processor.
+    // P2 has no processor list. Publish it through the native bias fallback.
+    std::memcpy(&bias,wheel.processor+0xd4,sizeof bias);
+    ReleaseSRWLockExclusive(&wheelLock);
+    return true;
+}
+
+using WheelInputFn=float(*)(void*,void*,void*);
+inline WheelInputFn originalWheelInput=nullptr;
+// The last stage of 381BD70 requires the local player's steering override
+// state (+10A0 -> +25F0). The clone has no such component. Use the same
+// native stick reader as P1 and keep its ordinary, unoverridden result.
+float WheelInputDetour(void* proc,void* driver,void* control) {
+    if (proc!=wheel.processor) return originalWheelInput(proc,driver,control);
+    using ReadStick=float(*)(void*,void*,void*);
+    return reinterpret_cast<ReadStick>(imageBase+0x381C2E0)(proc,&g_p2VehEntries[1],control);
+}
+// 5047FF0..504803D subtracts a second steering contribution from the
+// processor output. Restore the player value on the P2 car's physics
+// sample only. Keep the mirrored field (504813D) in sync.
+using SampleFn=uintptr_t(*)(void*,void*,void*,void*,uintptr_t,float*);
+inline SampleFn originalSample=nullptr;
+uintptr_t SampleDetour(void* veh,void* comp,void* c,void* d,uintptr_t e,float* out) {
+    auto r=originalSample(veh,comp,c,d,e,out);
+    if (t_spoofDriverEntityId && veh && c && comp && out &&
+        comp==processedCar.load(std::memory_order_acquire) &&
+        comp==activeCtrlCompFast.load(std::memory_order_acquire) &&
+        static_cast<unsigned char*>(veh)[0xFA]==0 && out[11]==-out[8]) {
+        const float offset=*reinterpret_cast<float*>(static_cast<unsigned char*>(c)+0xF0);
+        const float processed=out[8]+offset;
+        if (std::isfinite(processed) && std::abs(processed)<=1.f) {
+            out[8]=processed;
+            out[11]=-processed;
+        }
+    }
+    return r;
+}
+
 inline void ClearActiveLocked() {
+    processedCar.store(nullptr,std::memory_order_release);
+    if(activeVehPtr) ++driveSerial;
     activeVehPtr = nullptr;
     activeDriverId = 0;
     activeCtrl = {};
@@ -247,6 +325,8 @@ inline std::uint32_t ResolveActiveSpoofId(void* veh) {
             stale = true;
         } else {
             driverId = activeDriverId;
+            EnsureVehControlReady();
+            SetVehVirtualValue(1u, activeCtrl.readWheelAxis());
         }
     }
     ReleaseSRWLockShared(&stateLock);
@@ -268,6 +348,7 @@ inline std::uint32_t ApplyIfActive(void* veh, const char* sourceName) {
     std::uint32_t driverId = 0;
     CoopVehicleControl ctrl{};
     bool stale = false;
+    std::uint64_t serial=0;
 
     if (veh && activeCtrlCompFast.load(std::memory_order_relaxed) != nullptr) {
         AcquireSRWLockShared(&stateLock);
@@ -279,6 +360,7 @@ inline std::uint32_t ApplyIfActive(void* veh, const char* sourceName) {
                 targetComp = activeCtrlCompFast.load(std::memory_order_relaxed);
                 driverId = activeDriverId;
                 ctrl = activeCtrl;
+                serial=driveSerial;
             }
         }
         ReleaseSRWLockShared(&stateLock);
@@ -295,6 +377,9 @@ inline std::uint32_t ApplyIfActive(void* veh, const char* sourceName) {
         }
     }
 
+    std::uint32_t carId=0;
+    if (targetComp && (!SehReadEntityId(veh,&carId) ||
+        !SehMatchEntityId(SehGetDriverPed(getDriverPed,carId),driverId))) return 0;
     if (targetComp && originalSetVehProp && boxFloat) {
         struct WriteGuard {
             bool prev;
@@ -303,10 +388,16 @@ inline std::uint32_t ApplyIfActive(void* veh, const char* sourceName) {
         } guard;
 
         const float hbVal = ctrl.handbrake ? 1.0f : 0.0f;
-        WriteFloatProp(targetComp, kPropSteer, ctrl.steer);
-        WriteFloatProp(targetComp, kPropAiSteer, ctrl.steer);
-        WriteFloatProp(targetComp, kPropSteerRear, 0.0f);
-        WriteFloatProp(targetComp, kPropSteerBias, 0.0f);
+        EnsureVehControlReady();
+        SetVehVirtualValue(1u,ctrl.readWheelAxis());
+        float bias=0.f;
+        const bool native=ctrl.wheelAxis && static_cast<unsigned char*>(veh)[0xFA]==0 &&
+            UpdateWheel(veh,targetComp,driverId,serial,bias);
+        processedCar.store(native ? targetComp : nullptr,std::memory_order_release);
+        if (!native) WriteFloatProp(targetComp, kPropSteer, ctrl.steer);
+        WriteFloatProp(targetComp, kPropAiSteer, native ? 0.f : ctrl.steer);
+        if (!native) WriteFloatProp(targetComp, kPropSteerRear, 0.0f);
+        WriteFloatProp(targetComp, kPropSteerBias, bias);
         WriteFloatProp(targetComp, kPropThrottle, ctrl.throttle);
         WriteFloatProp(targetComp, kPropBrake, ctrl.brake);
         WriteFloatProp(targetComp, kPropAiBrake, ctrl.brake);
@@ -326,14 +417,21 @@ inline std::uint32_t ApplyIfActive(void* veh, const char* sourceName) {
 }
 
 std::uint8_t IsPlayerPedDetour(std::uint32_t entityId) {
-    if (t_spoofDriverEntityId && entityId == t_spoofDriverEntityId) {
+    if ((t_spoofDriverEntityId && entityId == t_spoofDriverEntityId) ||
+        coop_ped::IsScriptFocusPed(entityId)) {
         return 1;
     }
     return originalIsPlayerPed(entityId);
 }
 
 std::uint8_t IsPlayerPedAltDetour(std::uint32_t entityId) {
-    if (t_spoofDriverEntityId && entityId == t_spoofDriverEntityId) {
+    if ((t_spoofDriverEntityId && entityId == t_spoofDriverEntityId) ||
+        coop_ped::IsScriptFocusPed(entityId)) {
+        return 1;
+    }
+    if (coop_spoof::t_spoofPedPtr && imageBase &&
+        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == imageBase + 0x1A707A4 &&
+        coop_ped::IsActiveSpoofPedId(entityId)) {
         return 1;
     }
     return originalIsPlayerPedAlt(entityId);
@@ -439,6 +537,10 @@ std::int32_t Publish(const CoopVehicleControl* input) {
     std::uint32_t driverId = 0;
     void* driverPed = SehGetDriverPed(getDriverPed, entityId);
     if (driverPed) SehReadEntityId(driverPed, &driverId);
+    if (!driverId || originalIsPlayerPed(driverId)) {
+        ClearActive();
+        return 0;
+    }
 
     CoopVehicleControl clean = *input;
     clean.steer = ClampAxis(clean.steer, -1.0f, 1.0f);
@@ -448,9 +550,10 @@ std::int32_t Publish(const CoopVehicleControl* input) {
     clean.enabled = 1u;
 
     AcquireSRWLockExclusive(&stateLock);
-    EnsureVehControlReady();
-    SetVehVirtualValue(1u, -clean.steer);
-    SetVehVirtualValue(2u, 0.0f);
+    if (activeVehPtr != veh || activeDriverId != driverId) {
+        processedCar.store(nullptr,std::memory_order_release);
+        ++driveSerial;
+    }
     activeVehPtr = veh;
     activeDriverId = driverId;
     activeCtrl = clean;
@@ -500,6 +603,20 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
 
     imageBase = base;
     entityResolveFn = resolveFn;
+    constexpr std::uint8_t ctor[]{0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xec,0x38,0x48,0x89,0xd3};
+    constexpr std::uint8_t inputPrefix[]{0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x48,0xC5,0xF8,0x29};
+    constexpr std::uint8_t axisPrefix[]{0x56,0x57,0x53,0x48,0x81,0xEC,0xE0,0,0,0,0xC5,0x78};
+    constexpr std::uint8_t seatPrefix[]{0xB8,0x11,0x05,0,0,0x48,0x8D,0x15};
+    constexpr std::uint8_t occupantPrefix[]{0x0F,0xB6,0x01,0x48,0x83,0xF8,0x0F,0x77};
+    constexpr std::uint8_t readOffset[]{0xC5,0xFA,0x10,0xB3,0xF0,0,0,0};
+    nativeWheelReady=matches(0x5047DB0,computePrefix) && matches(0x5047FF0,readOffset) &&
+        matches(0x381AEF0,ctor) && matches(0x381B130,computePrefix) &&
+        matches(0x381BD70,inputPrefix) && matches(0x381C2E0,axisPrefix) &&
+        matches(0x4EB3780,seatPrefix) && matches(0x4EB37F0,occupantPrefix);
+    if (!nativeWheelReady) {
+        SHVI_LOG("coop vehicle: steering signature mismatch, direct control disabled");
+        return;
+    }
     getVehCtrlComp = reinterpret_cast<GetVehCtrlCompFn>(base + kGetVehCtrlCompRva);
     getDriverPed = reinterpret_cast<GetDriverPedFn>(base + kGetDriverPedRva);
     boxFloat = reinterpret_cast<BoxFloatFn>(base + kBoxFloatRva);
@@ -517,6 +634,10 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
     };
 
     auto status = createHook(kComputeVehCtrlRva, &ComputeVehCtrlDetour, originalComputeVehCtrl);
+    if (status == MH_OK) status = createHook(0x381BD70,&WheelInputDetour,originalWheelInput);
+    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base+0x381BD70));
+    if (status == MH_OK) status = createHook(0x5047DB0,&SampleDetour,originalSample);
+    if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base+0x5047DB0));
     if (status == MH_OK) status = createHook(kVehPhysicsTickRva, &VehPhysicsTickDetour, originalVehPhysicsTick);
     if (status == MH_OK) status = createHook(kIsPlayerPedRva, &IsPlayerPedDetour, originalIsPlayerPed);
     if (status == MH_OK) status = createHook(kIsPlayerPedAltRva, &IsPlayerPedAltDetour, originalIsPlayerPedAlt);
@@ -532,7 +653,7 @@ void Bind(EngineTable& table, std::uintptr_t base, std::size_t size, EntityResol
     if (status == MH_OK) status = MH_QueueEnableHook(reinterpret_cast<void*>(base + kVehPhysicsTickRva));
     if (status == MH_OK) status = MH_ApplyQueued();
     if (status != MH_OK) {
-        for (const auto rva : {kComputeVehCtrlRva, kVehPhysicsTickRva, kIsPlayerPedRva,
+        for (const auto rva : {0x5047DB0ull,0x381BD70ull, kComputeVehCtrlRva, kVehPhysicsTickRva, kIsPlayerPedRva,
                                kIsPlayerPedAltRva, kGetPlayerInfoRva, kCommitCtrlRva, kSetPropRva}) {
             MH_QueueDisableHook(reinterpret_cast<void*>(base + rva));
         }
@@ -551,7 +672,7 @@ void Disable() {
     hooksInstalled = false;
     ClearActive();
     if (!imageBase) return;
-    for (const auto rva : {kComputeVehCtrlRva, kVehPhysicsTickRva, kIsPlayerPedRva,
+    for (const auto rva : {0x5047DB0ull,0x381BD70ull, kComputeVehCtrlRva, kVehPhysicsTickRva, kIsPlayerPedRva,
                            kIsPlayerPedAltRva, kGetPlayerInfoRva, kCommitCtrlRva, kSetPropRva}) {
         MH_QueueDisableHook(reinterpret_cast<void*>(imageBase + rva));
     }

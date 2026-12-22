@@ -13,42 +13,14 @@ for (auto it = pendingSpawns.begin(); it != pendingSpawns.end();) {
         if (valid(confirmed)) api->log("story_probe: clone confirmed by model and position in two reads");
     }
     if (valid(confirmed)) {
-        if (!ownedGuest(confirmed) || is_already_tracked(confirmed) || trainer::ModelOf(confirmed) != spawnModel) {
+        if (!ownedGuest(confirmed) || is_already_tracked(confirmed) || trainer::ModelOf(confirmed) != kLuciaModel) {
             api->log("story_probe: clone identity check failed");
             spawnFailed[it->slotId] = true;
         } else {
             CloneSlot slot{};
             slot.actor = confirmed;
-            slot.characterName = (spawnModel == kCalModel) ? "Cal" : "Lucia (copia)";
-            if (spawnModel == kCalModel) {
-                const std::uint64_t reqOutfitHash = has("VI_REQUEST_PED_OUTFIT_ASYNC")
-                    ? shvi::sdk::EngineHash("VI_REQUEST_PED_OUTFIT_ASYNC")
-                    : (has("_0x0D705C30D6E46F42") ? shvi::sdk::EngineHash("_0x0D705C30D6E46F42") : 0ull);
-                std::uint32_t calOutfit = 0u;
-                const auto defaultOutfitFn = shvi::sdk::EngineHash("VI_COOP_PED_DEFAULT_OUTFIT");
-                if (api->native_exists(defaultOutfitFn)) {
-                    calOutfit = shvi::invoke<std::uint32_t>(defaultOutfitFn, static_cast<std::uint64_t>(kCalModel));
-                }
-                if (calOutfit == 0u && has("_GET_PERSCHAR_OUTFIT")) {
-                    calOutfit = A::_GET_PERSCHAR_OUTFIT(0xF7550E55u); // perschar "cal"
-                }
-                if (calOutfit != 0u && reqOutfitHash != 0ull) {
-                    const shvi_api* a = ::shvi::api();
-                    a->native_init(reqOutfitHash);
-                    a->native_push64(confirmed.lo);
-                    a->native_push64(confirmed.hi);
-                    a->native_push64(calOutfit);
-                    a->native_push64(0);
-                    a->native_push64(0);
-                    a->native_call();
-                }
-                char obuf[112];
-                std::snprintf(obuf, sizeof(obuf), "DUO model: Cal (outfit=0x%08X fn=%d)",
-                              calOutfit, reqOutfitHash != 0ull ? 1 : 0);
-                api->log(obuf);
-            } else {
-                api->log(("DUO model: " + slot.characterName).c_str());
-            }
+            slot.characterName = "Lucia (copia)";
+            api->log("DUO model: Lucia (copia)");
             slot.slotId = it->slotId;
             const auto& preferences = slotPreferences[slot.slotId];
             if (!legacyDemo) {
@@ -68,9 +40,7 @@ for (auto it = pendingSpawns.begin(); it != pendingSpawns.end();) {
                 A::SET_ENTITY_COORDS(confirmed, target, true, false, false, false, -1.0f);
             }
             if (hasStand) A::TASK_STAND_STILL(confirmed, -1);
-            const bool firstJoin = guest.owned.empty();
-            syncInventory();
-            equip(slot,firstJoin && !guest.owned.empty() ? guest.owned.front() : guest.selected,tNow);
+            initGuestInventory(slot, tNow);
             syncAt = tNow + 4000;
             clones.push_back(slot);
             char logBuf[128];
@@ -105,7 +75,7 @@ if (!pendingSpawns.empty() && std::none_of(pendingSpawns.begin(), pendingSpawns.
     auto& retry = pendingSpawns.front();
     if (!streamingSince) {
         streamingSince = tNow;
-        spawnModel = fallback_guest_model(player);
+        spawnModel = kLuciaModel;
         if (canStreamModel && spawnModel && !trainer::ModelQuery("HAS_MODEL_LOADED",spawnModel)) {
             streamingModel = spawnModel;
             shvi::invoke<void>(shvi::sdk::EngineHash("REQUEST_MODEL"),streamingModel,false);

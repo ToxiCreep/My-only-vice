@@ -18,13 +18,14 @@ auto guestAim = [&](CloneSlot& c, const CloneInput& input, Vec3 origin, bool fre
         float x,y;
         return !hasScreenCoord || project(p,x,y);
     };
-    if (fresh || !eligible(c.lastAimLock,c.vehicleLock)) {
+    if (c.freeAim || fresh || !eligible(c.lastAimLock,c.vehicleLock)) {
         if (fresh || valid(c.lastAimLock)) c.scanAt = 0;
         c.lastAimLock = {};
+        c.vehicleLock = false;
         c.flick = {};
     }
     auto direction = valid(c.lastAimLock) ? c.flick.update(input.aimRight,input.aimUp,tNow) : D::Center;
-    if ((!valid(c.lastAimLock) && tNow >= c.scanAt) || direction != D::Center) {
+    if (!c.freeAim && ((!valid(c.lastAimLock) && tNow >= c.scanAt) || direction != D::Center)) {
         c.scanAt = tNow + 180;
         Ref best{};
         bool vehicle = false;
@@ -87,33 +88,46 @@ auto guestAim = [&](CloneSlot& c, const CloneInput& input, Vec3 origin, bool fre
         return true;
     };
     if (c.vehicleLock) {
-        Vec3 weak{};
-        switch (c.flick.zone) {
-        case D::Up:
-            if (tryVehicleBone("fuel_tank", weak) || tryVehicleBone("engine", weak) ||
-                tryVehicleBone("engineblock", weak)) return c.reticle = weak;
-            return c.reticle = {base.x, base.y, base.z + .25f};
-        case D::Left:
-            if (tryVehicleBone("wheel_lf", weak) || tryVehicleBone("wheel_lr", weak)) return c.reticle = weak;
-            return c.reticle = {base.x - .75f * camRx, base.y - .75f * camRy, base.z - .35f};
-        case D::Right:
-            if (tryVehicleBone("wheel_rf", weak) || tryVehicleBone("wheel_rr", weak)) return c.reticle = weak;
-            return c.reticle = {base.x + .75f * camRx, base.y + .75f * camRy, base.z - .35f};
-        case D::Down: {
-            Vec3 lr{}, rr{};
-            const bool hasLr = tryVehicleBone("wheel_lr", lr);
-            const bool hasRr = tryVehicleBone("wheel_rr", rr);
-            if (hasLr && hasRr)
-                return c.reticle = (dist_sq(origin, lr) <= dist_sq(origin, rr)) ? lr : rr;
-            if (hasLr) return c.reticle = lr;
-            if (hasRr) return c.reticle = rr;
-            return c.reticle = {base.x, base.y, base.z - .35f};
-        }
-        default:
-            if (tryVehicleBone("seat_dside_f", weak) || tryVehicleBone("windscreen", weak))
-                return c.reticle = weak;
-            return c.reticle = base;
-        }
+        // Select the near axle or near side in camera space. Never fabricate a
+        // wheel position if the bones, projection or collision query fail.
+        c.reticle = base;
+        if ((c.flick.zone != D::Left && c.flick.zone != D::Right) ||
+            !wheelRay || !hasForward || !finite(activeCamPos)) return base;
+        const auto fwd = A::GET_ENTITY_FORWARD_VECTOR(c.lastAimLock);
+        if (!finite(fwd) || std::hypot(fwd.x,fwd.y)<.5f) return base;
+        const float dx=activeCamPos.x-base.x,dy=activeCamPos.y-base.y;
+        const float front=dx*fwd.x+dy*fwd.y, right=dx*fwd.y-dy*fwd.x;
+        const bool endOn=std::abs(front)>std::abs(right);
+        const bool positive=endOn ? front>0 : right>0;
+        const char* first=endOn ? (positive ? "wheel_lf":"wheel_lr") :
+                                  (positive ? "wheel_rf":"wheel_lf");
+        const char* second=endOn ? (positive ? "wheel_rf":"wheel_rr") :
+                                   (positive ? "wheel_rr":"wheel_lr");
+        Vec3 a{},b{};
+        if (!tryVehicleBone(first,a) || !tryVehicleBone(second,b)) return base;
+        auto screenX=[&](Vec3 pt) {
+            float x=0,y=0;
+            if (project(pt,x,y)) return x;
+            return -1.f;
+        };
+        float ax=screenX(a),bx=screenX(b);
+        if (ax<0 || bx<0 || std::abs(ax-bx)<.001f) return base;
+        const auto point=((ax<bx)==(c.flick.zone==D::Left)) ? a:b;
+        auto clearToWheel=[&](Vec3 start) {
+            const float distance=std::sqrt(dist_sq(start,point));
+            if (!std::isfinite(distance) || distance<.4f) return false;
+            // Stop at the near surface of the tire rather than inside its hub.
+            const float k=.32f/distance;
+            Vec3 end{point.x+(start.x-point.x)*k,point.y+(start.y-point.y)*k,point.z+(start.z-point.z)*k};
+            const auto ray=A::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(start,end,19,c.actor,7);
+            if (!ray) return false;
+            alignas(16) std::uint64_t hit[4]{},pos[4]{},normal[4]{},object[4]{};
+            return A::GET_SHAPE_TEST_RESULT(ray,shvi_p2u(hit),shvi_p2u(pos),shvi_p2u(normal),shvi_p2u(object),false)==2 && !hit[0];
+        };
+        Vec3 muzzle=origin;
+        muzzle.z+=.45f;
+        if (clearToWheel(muzzle) && clearToWheel(activeCamPos)) c.reticle=point;
+        return c.reticle;
     }
     const char* bone = "skel_spine3";
     float z = .25f, side = 0.f;

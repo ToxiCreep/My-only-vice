@@ -68,6 +68,14 @@ static SdlRead readSdl = nullptr;
 static SdlRoute routeSdl = nullptr;
 static void (*shareSdl)(std::uint32_t) = nullptr;
 static int (*takeSdl)() = nullptr;
+static void (*wheelSdl)(std::uint32_t,std::uint32_t) = nullptr;
+bool Bridge::HasGuestWheel() const { return wheelSdl!=nullptr; }
+void Bridge::HoldGuestWheel(std::uint32_t slot) const { if(wheelSdl) wheelSdl(slot,1); }
+static void (*menuSdl)(std::uint32_t,std::uint32_t) = nullptr;
+bool Bridge::HasVehicleMenuOwnership() const { return menuSdl != nullptr; }
+void Bridge::OwnVehicleMenu(std::uint32_t owner,std::uint32_t guestSlot) const {
+    if (menuSdl) menuSdl(owner,guestSlot);
+}
 void Bridge::ShareVehicle(std::uint32_t guestSlot) const {
     if (shareSdl) shareSdl(guestSlot);
 }
@@ -82,6 +90,8 @@ bool Bridge::Read(Snapshot& snapshot) {
             routeSdl = reinterpret_cast<SdlRoute>(GetProcAddress(module,"DuoRouteV1"));
             shareSdl = reinterpret_cast<decltype(shareSdl)>(GetProcAddress(module,"DuoShareV1"));
             takeSdl = reinterpret_cast<decltype(takeSdl)>(GetProcAddress(module,"DuoTakeEnterV1"));
+            wheelSdl = reinterpret_cast<decltype(wheelSdl)>(GetProcAddress(module,"DuoGuestWheelV3"));
+            menuSdl = reinterpret_cast<decltype(menuSdl)>(GetProcAddress(module,"DuoVehicleMenuV2"));
         }
         return readSdl && routeSdl && readSdl(&snapshot,sizeof(snapshot)) == 1;
     }

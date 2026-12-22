@@ -24,6 +24,10 @@ public:
     void SetRoute(Route route) const;
     bool TakeEnter() const;
     void ShareVehicle(std::uint32_t guestSlot) const;
+    bool HasGuestWheel() const;
+    void HoldGuestWheel(std::uint32_t slot) const;
+    bool HasVehicleMenuOwnership() const;
+    void OwnVehicleMenu(std::uint32_t owner, std::uint32_t guestSlot) const;
 
 private:
     void* page_ = nullptr;

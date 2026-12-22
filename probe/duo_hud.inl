@@ -3,7 +3,7 @@ if (!clones.empty() && !menuBlocksGameplay && !cinematicView && screenFadedIn &&
     (gameplayView || coopCam.renderConfirmed)) {
     auto& p2=clones.front();
     if (!p2.isDowned && valid(p2.actor) && A::DOES_ENTITY_EXIST(p2.actor) &&
-        !p2.storageHeld && !p2.vehicleMenu) {
+        !p2.storageHeld && !p2.vehicleMenu && !p2.invHudActive) {
         const float ratio=hasAspect ? A::_GET_ASPECT_RATIO() : 16.f/9.f;
         if (menuAvailable && !menu.IsOpen()) {
             using namespace shvi::ui;

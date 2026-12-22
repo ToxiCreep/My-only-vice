@@ -51,6 +51,9 @@
         // Repair a delayed, unrequested displacement while the pair is still near
         // the car. A deliberate exit or a move to another car ends the reservation.
         const bool exitRequest = inCar && !stolen && pressed && !buffered && !nativeEnter;
+        // A seat may disappear during native exit/seat transitions.
+        if (!ride.confirmed || inCar || !guestDriving) ride.lostSince=0;
+        else if (!ride.lostSince) ride.lostSince=tNow;
         const bool repeatedLoss = ride.confirmed && !inCar && ride.previousRecovery &&
             tNow - ride.previousRecovery < 10000;
         if (exitRequest || repeatedLoss ||
@@ -117,16 +120,23 @@
                             ride.seat = next.value_or(-1);
                         }
                         if (ride.seat >= 0) {
-                            if (ride.confirmed && !inCar) {
+                            if (stolen) {
+                                // Only displace a driver in the pre-existing carjack recovery.
+                                A::SET_PED_INTO_VEHICLE(player,ride.car,ride.seat);
+                                ++ride.attempts;
+                            } else if (ride.lostSince && tNow-ride.lostSince>=500 &&
+                                       !playerInVeh && !menuBlocksGameplay && !down &&
+                                       !valid(playerApproach.vehicle) && !jacking &&
+                                       std::abs(A::GET_ENTITY_SPEED(ride.car))<.18f) {
+                                // Do not cancel or warp an ejected passenger in a physics transition.
                                 ride.previousRecovery=ride.lastRecovery;
                                 ride.lastRecovery=tNow;
-                                cancel_vehicle_entry(player);
-                                api->log("DUO: restoring lost passenger seat");
+                                ride.confirmed=false;
+                                ride.approaching=true;
+                                ride.deadline=tNow+kVehicleEntryTimeoutMs;
+                                enter_seat(player,ride.car,ride.seat);
+                                api->log("DUO: requested passenger re-entry through door");
                             }
-                            // Emergency repair only after an actual driver displacement or a
-                            // previously confirmed passenger ejection. Never skip a normal entry.
-                            A::SET_PED_INTO_VEHICLE(player,ride.car,ride.seat);
-                            ++ride.attempts;
                         }
                     }
                 }

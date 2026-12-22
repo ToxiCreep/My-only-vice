@@ -6,20 +6,29 @@ std::uint64_t hashValue, args[12], out[3], seats[4]{2,0,0,0};
 int entries, entrySeat, entryPed;
 int pushed, writes, openLid, closeLid, ducks, clears, hands, motionForces;
 std::uint32_t lastMotionHash;
+float rideSpeed=0.f;
 bool dropFirst, bootOpen, withBoot;
 int engine=-1, lamps=-1, lower=-1, raiseWindow=-1;
 int storageCalls,pointsNear,scenarioCalls;
+int focusCalls, focusClears;
+CoopInteractFocus lastFocus{};
 Vec3 center{}, storyPosition{};
 bool storyNoCollision=false,storyFrozen=false;
 std::uint64_t* invoke() {
     out[0]=out[1]=out[2]=0;
-    if (hashValue==shvi_engine_hash("GET_ENTITY_COORDS")) std::memcpy(out,args[0]==9 ? &storyPosition : &center,sizeof(center));
+    if (hashValue==kPublishCoopInteractFocus) {
+        lastFocus=*reinterpret_cast<const CoopInteractFocus*>(args[0]);
+        if (lastFocus.enabled) ++focusCalls; else ++focusClears;
+        out[0]=lastFocus.enabled ? kCoopInteractApplied : kCoopInteractUnbound;
+    }
+    else if (hashValue==shvi_engine_hash("GET_ENTITY_COORDS")) std::memcpy(out,args[0]==9 ? &storyPosition : &center,sizeof(center));
     else if (hashValue==shvi_engine_hash("IS_PLAYER_SWITCH_IN_PROGRESS") ||
              hashValue==shvi_engine_hash("IS_ENTITY_DEAD") ||
              hashValue==shvi_engine_hash("IS_PED_IN_ANY_VEHICLE")) out[0]=0;
     else if (hashValue==shvi_engine_hash("_IS_ENTITY_FROZEN")) out[0]=storyFrozen;
     else if (hashValue==shvi_engine_hash("GET_ENTITY_COLLISION_DISABLED")) out[0]=storyNoCollision;
     else if (hashValue==shvi_engine_hash("DOES_ENTITY_EXIST")) out[0]=args[0]!=0;
+    else if (hashValue==shvi_engine_hash("GET_ENTITY_SPEED")) std::memcpy(out,&rideSpeed,sizeof(rideSpeed));
     else if (hashValue==shvi_engine_hash("GET_VEHICLE_PED_IS_USING")) out[0]=1;
     else if (hashValue==shvi_engine_hash("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS")) out[0]=3;
     else if (hashValue==shvi_engine_hash("IS_VEHICLE_SEAT_FREE")) out[0]=!seats[1+int(args[2])];
@@ -207,19 +216,29 @@ int main() {
     CHECK(seats[0]==2 && seats[1]==3);
     tick(11600,false);
     seats[1]=0;
-    tick(12100,false);
-    CHECK(seats[1]==3 && ride.confirmed);
-    // A third ejection within ten seconds releases P1 instead of trapping him.
-    for (unsigned i=0;i<2;++i) {
+    const int beforeLossWrites=writes, beforeLossEntries=entries;
+    tick(11700,false);
+    CHECK(!seats[1] && writes==beforeLossWrites && entries==beforeLossEntries);
+    seats[1]=3; // One missed sample self-corrects.
+    tick(11800,false);
+    CHECK(ride.confirmed && !ride.lostSince);
+    for (unsigned i=0;i<3;++i) {
         unsigned base=12100+i*3200;
-        for (unsigned dt=100;dt<=3100;dt+=100) tick(base+dt,false);
-        CHECK(ride.attempts==0);
         seats[1]=0;
-        tick(base+3200,false);
-        CHECK(seats[0]==2 && seats[1]==(i==0 ? 3 : 0));
+        rideSpeed=8.f;
+        tick(base,false); tick(base+350,false); tick(base+700,false);
+        CHECK(!seats[1] && entries==beforeLossEntries+int(i) && writes==beforeLossWrites);
+        rideSpeed=0.f;
+        tick(base+1050,false);
+        if (i<2) {
+            CHECK(ride.approaching && entryPed==3 && entrySeat==0 && seats[1]==3);
+            for (unsigned dt=1100;dt<=3100;dt+=100) tick(base+dt,false);
+            CHECK(ride.confirmed);
+        }
     }
+    CHECK(writes==beforeLossWrites && entries==beforeLossEntries+2);
     CHECK(!ride.confirmed && !passengerEntry.redirecting && p1LeavingUntil>18500);
-    tick(19000,false);
+    tick(20000,false);
     tick(36000,true);
     tick(36500,false);
     CHECK(seats[0]==2 && seats[1]==3);
@@ -276,6 +295,18 @@ int main() {
     bootOpen=false; // Lid moving when the second press arrives.
     action(13200,0); action(14200,kXInputDpadRight);
     CHECK(closeLid==2 && hands==1);
+    using TR=duo::Traversal::Result;
+    duo::Traversal tr{100,0};
+    CHECK(tr.update(300,false)==TR::Wait);
+    CHECK(tr.update(460,false)==TR::RetryJump);
+    CHECK(tr.update(461,false)==TR::Ready);
+    tr={100,0};
+    CHECK(tr.update(300,true)==TR::Wait && tr.update(430,false)==TR::Wait);
+    CHECK(tr.update(559,false)==TR::Ready);
+    tr={100,0};
+    CHECK(tr.update(2600,true)==TR::Ready);
+    tr={100,0};
+    CHECK(tr.update(50,false)==TR::Ready);
     duo::Jump j;
     CHECK(!duo::requestPlayerJump(&j,&j,false));
     CHECK(!duo::requestPlayerJump(nullptr,&j,true));
@@ -298,7 +329,8 @@ int main() {
     CHECK(duo::drivePowerMultiplier(1.f) > 2.1f && duo::drivePowerMultiplier(.5f) > 1.f);
     shvi::ui::DrawList shapes;
     coop_menu::Menu::GuestMarker(shapes,.5f,.5f);
-    CHECK(shapes.size()==81); // (15 outline + 12 fill) * three
+    const shvi::ui::Color menuPink{213,139,174,255};
+    CHECK(shapes.size()==81 && shapes.back().color==menuPink); // (15 outline + 12 fill) * three
     for (float aspect : {4.f/3.f,16.f/9.f,21.f/9.f}) {
         shapes.clear();
         coop_menu::Menu::GuestMarker(shapes,.5f,.5f,aspect);
@@ -341,7 +373,8 @@ int main() {
         CloneSlot c{}; c.actor={2,0};
         coop_input::Bridge inputBridge;
         bool canScanScenario=true,canScenario=true,canLocateActivity=false,canTakeVehicle=false;
-        bool hasInteractFocus=false,checkAir=false;
+        bool hasInteractFocus=false,checkAir=false,hasIsAttached=false;
+        auto collectPromptPickup=[](CloneSlot&,duo::Time){return false;};
         VehicleApproach playerApproach{};
         auto context=[&](duo::Time tNow,bool down,bool edge,bool kb=false) {
             const auto device=kb ? InputDevice::Keyboard : InputDevice::Pad1;
@@ -432,6 +465,51 @@ int main() {
         CHECK(lower==1 && !bootOpen && lamps==2 && engine==1);
         seats[0]=seats[1]=0;
     }
+    {
+        duo::VehicleMenuOwnership o;
+        CHECK(o.update(true,false,true)==2);
+        CHECK(o.update(true,true,true)==2); // P1 cannot steal a P2 wheel.
+        CHECK(o.update(true,true,false)==0); // Losing held Left is not a new open.
+        CHECK(o.update(true,true,false)==0);
+        CHECK(o.update(true,false,false)==0);
+        CHECK(o.update(true,true,false)==1);
+        CHECK(o.update(true,true,true)==1); // P2 cannot steal a P1 wheel.
+        CHECK(o.update(true,false,true)==0);
+        CHECK(o.update(true,false,false)==0);
+        CHECK(o.update(true,true,true)==1); // Same-sample tie is deterministic.
+        CHECK(o.update(false,true,true)==0);
+        CHECK(o.update(true,true,true)==0); // Blocked/changed car requires fresh input.
+        CHECK(o.update(true,false,false)==0);
+        CHECK(o.update(true,false,true)==2);
+    }
+    {
+        CloneSlot c{}; c.actor={2,9};
+        CloneInput in{};
+        bool inVeh=true, menuBlocksGameplay=false, hasInteractFocus=true;
+        unsigned vehicleMenuOwner=0;
+        auto menuStep=[&] {
+            #include "guest_vehicle_menu.inl"
+        };
+        for (int guestSeat : {-1,0}) {
+            c={}; c.actor={2,9}; in={}; vehicleMenuOwner=0;
+            seats[0]=guestSeat==-1 ? 2 : 3; seats[1]=guestSeat==0 ? 2 : 3;
+            menuStep(); CHECK(!c.interactFocusActive && !c.vehicleMenu);
+            vehicleMenuOwner=2; in.aim=in.fire=in.handbrake=in.jumpPressed=true;
+            in.carModifier=true; in.carButtons=31; in.wheelHeld=true;
+            menuStep();
+            CHECK(c.interactFocusActive && c.vehicleMenu && lastFocus.pedLo==2 && lastFocus.pedHi==9);
+            CHECK(!in.aim && !in.fire && !in.handbrake && !in.jumpPressed && !in.carModifier && !in.carButtons && !in.wheelHeld);
+            vehicleMenuOwner=0; menuStep(); CHECK(!c.interactFocusActive && !c.vehicleMenu && !lastFocus.enabled);
+        }
+        vehicleMenuOwner=2; menuStep(); CHECK(c.interactFocusActive);
+        vehicleMenuOwner=1; menuStep(); CHECK(!c.interactFocusActive && !c.vehicleMenu);
+        vehicleMenuOwner=2; menuStep(); CHECK(c.interactFocusActive);
+        menuBlocksGameplay=true; menuStep(); CHECK(!c.interactFocusActive && !c.vehicleMenu);
+        menuBlocksGameplay=false; menuStep(); CHECK(c.interactFocusActive);
+        inVeh=false; menuStep(); CHECK(!c.interactFocusActive && c.vehMenuGraceUntilMs==0);
+        inVeh=true; hasInteractFocus=false; vehicleMenuOwner=0; menuStep(); CHECK(!c.interactFocusActive && !c.vehicleMenu);
+        CHECK(focusCalls>=5 && focusClears>=5);
+    }
     duo::CarControls down;
     CHECK(!down.pressed(false,4,true) && !down.pressed(true,4,true));
     CHECK(!down.pressed(true,0,true) && down.pressed(true,4,true)==4);
@@ -455,6 +533,104 @@ int main() {
         CHECK(steer.value==0);
         for(int i=0;i<fps;++i) steer.update(.5f,1.f/fps);
         CHECK(steer.value>.3f && steer.value<.36f);
+        for (float sign : {-1.f,1.f}) {
+            for(int i=0;i<fps/3;++i) steer.update(sign*.11f,1.f/fps);
+            CHECK(sign*steer.value>.05f);
+            for(int i=0;i<fps/4;++i) steer.update(sign*.047f,1.f/fps);
+            CHECK(steer.value==0.f);
+            CHECK(steer.update(sign*.06f,1.f/fps)==0.f);
+            CHECK(steer.update(sign*.07f,1.f/fps)*sign>0.f);
+        }
+    }
+    {
+        for (float sign : {-1.f,1.f}) {
+            duo::Steering st;
+            auto drive=[&](float x,float v) {
+                return duo::computeDirectDrive(sign*x,1.f,0.f,false,v,st,1.f/60.f);
+            };
+            for (int i=0;i<30;++i) drive(.126f,17.f);
+            const auto turn=drive(.126f,17.f);
+            CHECK(sign*turn.steer<-.018f && sign*turn.steer>-.023f);
+            CHECK(drive(0.f,17.f).steer==0.f);
+            for(int i=0;i<180;++i) CHECK(drive(.046f,25.f).steer==0.f);
+            for(int i=0;i<30;++i) drive(.126f,0.f);
+            CHECK(sign*drive(.126f,0.f).steer<-.065f);
+        }
+        // The fallback value is independent of the MoveLR action used by
+        // the native steering processor. Old senders zero the reserved bytes.
+        CoopVehicleControl vehicle{};
+        vehicle.steer=-.5f;
+        CHECK(vehicle.wheelAxis==0 && vehicle.readWheelAxis()==.5f);
+        for(float sign : {-1.f,1.f}){
+            for(int v : {0,6750,9000,11000,18000,32767}){
+                float x=normalize_stick(static_cast<std::int16_t>(sign*v),kNativeSteerDeadzone);
+                vehicle.setWheelAxis(x);
+                CHECK(vehicle.wheelAxis!=0);
+                CHECK(std::abs(vehicle.readWheelAxis()-x)<.00002f);
+            }
+        }
+        CHECK(std::abs(normalize_stick(11000,kNativeSteerDeadzone)-.163355f)<.000001f);
+        vehicle.setWheelAxis(0);
+        CHECK(vehicle.readWheelAxis()==0.f);
+        duo::FootTrigger trigger;
+        using R=duo::FootTrigger::Request;
+        CHECK(trigger.update(true,false,100)==R::Pull);
+        CHECK(trigger.update(true,false,122)==R::Pull);
+        CHECK(trigger.update(true,true,145)==R::Aim);
+        CHECK(trigger.update(true,false,325)==R::Aim);
+        CHECK(trigger.update(false,false,330)==R::Aim);
+        CHECK(trigger.update(true,true,400)==R::Aim); // previous shot is still active
+        CHECK(trigger.update(true,false,425)==R::Pull);
+        CHECK(trigger.update(true,true,450)==R::Aim);
+        CHECK(trigger.update(true,false,699)==R::Aim);
+        CHECK(trigger.update(true,false,700)==R::Sustain);
+        CHECK(trigger.update(true,true,735)==R::Sustain);
+        CHECK(trigger.update(false,false,736)==R::Aim);
+        CHECK(trigger.update(true,false,800)==R::Pull);
+        CHECK(trigger.update(false,false,801)==R::Aim);
+        CHECK(trigger.update(false,true,830)==R::Aim);
+        // Semi-auto gating: one pull per press, never transitions to Sustain.
+        CHECK(trigger.update(true,false,900,false)==R::Pull);
+        CHECK(trigger.update(true,true,925,false)==R::Aim);
+        CHECK(trigger.update(true,false,1500,false)==R::Aim);
+        CHECK(trigger.update(false,false,1520,false)==R::Aim);
+        // Angular aim threshold at 25 m: 0.43 deg jitter must not re-issue,
+        // while a ~4 deg pan must refresh.
+        constexpr float kCos2Deg = 0.9993908f;
+        CHECK(!duo::aimDirectionChanged(0.f,0.f,0.f, 0.f,25.f,0.f, 0.25f,25.f,0.f, kCos2Deg));
+        CHECK( duo::aimDirectionChanged(0.f,0.f,0.f, 0.f,25.f,0.f, 1.80f,25.f,0.f, kCos2Deg));
+        CHECK( duo::aimDirectionChanged(0.f,0.f,0.f, 0.f,3.f,0.f,  0.30f,3.f,0.f,  kCos2Deg));
+        duo::CloseInput r2;
+        CHECK(r2.update(true,true));    // Hit immediately, never again on release.
+        CHECK(!r2.update(false,true));
+        CHECK(r2.update(true,true));
+        for (int tick=0;tick<180;++tick) CHECK(!r2.update(true,true));
+        CHECK(!r2.update(false,true));
+        CHECK(!r2.update(true,false));  // Started while armed or blocked.
+        CHECK(!r2.update(true,true));   // Holstering cannot convert that press.
+        CHECK(!r2.update(false,true));
+        CHECK(r2.update(true,true));
+        duo::GaitInput tired;
+        using State=duo::Gait;
+        tired.update(true,true,false,false,10);
+        tired.update(false,true,false,false,20);
+        CHECK(tired.update(true,true,false,false,30)==State::Sprint);
+        tired.sprintDenied();
+        CHECK(tired.update(true,true,false,false,40)==State::Jog);
+        CHECK(tired.update(false,true,false,false,5000)==State::Jog);
+        CHECK(tired.update(true,true,false,false,5200)==State::Sprint);
+        duo::GaitInput input;
+        using G=duo::Gait;
+        CHECK(input.update(true,true,false,false,100)==G::Jog);
+        CHECK(input.update(true,true,false,false,220)==G::Jog);
+        input.update(false,true,false,false,270);
+        CHECK(input.update(true,true,false,false,500)==G::Sprint);
+        input.update(false,true,false,false,650);
+        CHECK(input.update(true,true,false,false,900)==G::Jog);
+        CHECK(input.update(false,false,false,false,970)==G::Jog);
+        CHECK(input.update(false,false,false,false,1250)==G::Walk);
+        CHECK(input.update(true,true,true,false,1400)==G::Walk);
+        CHECK(input.update(true,true,false,false,1500)==G::Walk);
     }
     CloneInput stick{};
     auto dir=[&](){return guest_motion(stick,false,0,1,1,0);};
@@ -465,7 +641,9 @@ int main() {
     CHECK(std::abs(dir()->heading-1.75f*kPi)<.001f && dir()->rate==1.f);
     stick.moveFwd=0; stick.moveRight=-.35f;
     CHECK(std::abs(dir()->heading-.5f*kPi)<.001f && dir()->blend<=1.f);
-    stick.moveRight=-1; stick.sprint=true;
+    stick.moveRight=-1; stick.jog=true;
+    CHECK(dir()->blend==2.f);
+    stick.jog=false; stick.sprint=true;
     CHECK(dir()->blend>2.5f);
     CHECK(guest_motion(stick,true,0,1,1,0)->blend>2.5f);
     stick.sprint=false;
@@ -504,7 +682,12 @@ int main() {
     CHECK(changing_seat(walk,7900) && !changing_seat(walk,8600));
     begin_guest_entry(walk,{1,0},0,2000);
     CHECK(entrySeat==0 && seats[1]==2 && writes==repairs);
-    for (auto& part:shapes) CHECK(part.kind==shvi::ui::DrawCmd::Rect && part.text.empty() && part.color.g>part.color.r);
+    const shvi::ui::Color outline{34,15,26,245};
+    for (std::size_t i=0;i<shapes.size();++i) {
+        const auto& part=shapes[i];
+        CHECK(part.kind==shvi::ui::DrawCmd::Rect && part.text.empty());
+        CHECK(part.color==(i<45 ? outline : menuPink));
+    }
     {
         duo::HudFade hud;
         CHECK(hud.update(1000, .05f, 130.f, 130.f, 42.f, 42.f, 1.f, 0, 0, false, false) == 1.f);
@@ -547,6 +730,84 @@ int main() {
         // Handbrake overrides gas and engages handbrake flag
         dd = duo::computeDirectDrive(-1.0f, 1.0f, 0.0f, true, 10.0f, st, 0.05f);
         CHECK(dd.handbrake == 1 && dd.throttle == 0.0f && dd.brake == 0.0f);
+    }
+    // Priority 3: P2 independent native inventory isolation & exclusive native HUD ownership.
+    {
+        using namespace duo;
+        CHECK(classifyInventoryId(static_cast<std::int32_t>(kInvStoryLucia)) == InventoryKind::StoryProtagonist);
+        CHECK(classifyInventoryId(static_cast<std::int32_t>(kInvStoryJason)) == InventoryKind::StoryProtagonist);
+        CHECK(classifyInventoryId(static_cast<std::int32_t>(kInvStorySlot3)) == InventoryKind::StoryProtagonist);
+        CHECK(classifyInventoryId(static_cast<std::int32_t>(kInvGenericPlayer)) == InventoryKind::GenericPlayer);
+        CHECK(classifyInventoryId(static_cast<std::int32_t>(0xBFFFFFFAu)) == InventoryKind::MissionSingleton);
+        CHECK(classifyInventoryId(static_cast<std::int32_t>(0xA100002Du)) == InventoryKind::DynamicEntity);
+        CHECK(classifyInventoryId(static_cast<std::int32_t>(0xD0000123u)) == InventoryKind::DynamicEntity);
+        CHECK(classifyInventoryId(-1) == InventoryKind::Invalid);
+        CHECK(classifyInventoryId(0) == InventoryKind::Invalid);
+        CHECK(!engineAllowsItemRemoval(static_cast<std::int32_t>(kInvStoryLucia)));
+        CHECK(!engineAllowsItemRemoval(static_cast<std::int32_t>(kInvStoryJason)));
+        CHECK(engineAllowsItemRemoval(static_cast<std::int32_t>(0xA100002Du)));
+        CHECK(engineAllowsItemRemoval(static_cast<std::int32_t>(0xD0000123u)));
+
+        const PedInventoryBinding p1Jason{101u, static_cast<std::int32_t>(kInvStoryJason), true};
+        const PedInventoryBinding p1Lucia{102u, static_cast<std::int32_t>(kInvStoryLucia), true};
+        const PedInventoryBinding p2PedDyn{205u, static_cast<std::int32_t>(0xA1000033u), true};
+        const PedInventoryBinding p2Dyn{205u, static_cast<std::int32_t>(0xD0000042u), true};
+        const PedInventoryBinding p2Alias{205u, static_cast<std::int32_t>(kInvStoryLucia), true};
+        const PedInventoryBinding p2Mission{205u, static_cast<std::int32_t>(0xBFFFFFFBu), true};
+        const PedInventoryBinding p2SamePed{101u, static_cast<std::int32_t>(0xA1000033u), true};
+        CHECK(validateP2InventoryIsolation(p1Jason, p2PedDyn) == IsolationStatus::Isolated);
+        CHECK(validateP2InventoryIsolation(p1Lucia, p2PedDyn) == IsolationStatus::Isolated);
+        CHECK(validateP2InventoryIsolation(p1Jason, p2Dyn) == IsolationStatus::Isolated);
+        CHECK(validateP2InventoryIsolation(p1Jason, p2Alias) == IsolationStatus::AliasesProtectedStoryInventory);
+        CHECK(validateP2InventoryIsolation(p1Lucia, p2Alias) == IsolationStatus::SameInventoryAsP1);
+        CHECK(validateP2InventoryIsolation(p1Jason, p2Mission) == IsolationStatus::UsesMissionSingleton);
+        CHECK(validateP2InventoryIsolation(p1Jason, p2SamePed) == IsolationStatus::SamePedAsP1);
+
+        GuestShoulder key;
+        CHECK(!key.update(true,true,0).wheel);
+        CHECK(key.update(false,true,100).quick);
+        CHECK(!key.update(false,true,110).quick);
+        CHECK(!key.update(true,false,200).wheel);
+        CHECK(!key.update(true,true,500).wheel);
+        CHECK(!key.update(false,true,520).quick);
+        CHECK(!key.update(true,true,600).wheel);
+        CHECK(!key.update(true,true,789).wheel);
+        CHECK(key.update(true,true,790).wheel);
+        CHECK(key.update(false,true,810).wheel);
+        CHECK(!key.update(false,true,1020).wheel);
+        CHECK(!key.update(true,true,1100).wheel);
+        CHECK(!key.update(false,false,1200).quick);
+        NativeInventoryHudOwnership arb;
+        CHECK(arb.update(1000, true, false, true, NativeInventoryMode::WeaponWheel, false, false) == 0);
+        CHECK(arb.update(1050, true, false, false, NativeInventoryMode::WeaponWheel, false, true) == 0);
+        CHECK(arb.update(1100, true, false, true, NativeInventoryMode::WeaponWheel, false, true) == 2);
+        CHECK(arb.update(1140, true, true, true, NativeInventoryMode::WeaponWheel, true, true) == 2);
+        CHECK(arb.update(1200, true, true, false, NativeInventoryMode::WeaponWheel, true, true) == 2);
+        CHECK(arb.update(1240, true, true, false, NativeInventoryMode::WeaponWheel, false, true) == 0);
+        CHECK(arb.update(1300, true, false, false, NativeInventoryMode::WeaponWheel, false, true) == 0);
+        CHECK(arb.update(1340, true, true, false, NativeInventoryMode::WeaponWheel, true, true) == 1);
+        CHECK(arb.update(1380, true, true, true, NativeInventoryMode::WeaponWheel, true, true) == 1);
+        // WeaponWheel held >1.5s as a HUD widget (uiAppRunning=false) stays owned until LB release + brief commit tail.
+        NativeInventoryHudOwnership wheelHold;
+        CHECK(wheelHold.update(1000, true, false, true, NativeInventoryMode::WeaponWheel, false, true) == 2);
+        CHECK(wheelHold.update(4000, true, false, true, NativeInventoryMode::WeaponWheel, false, true) == 2);
+        CHECK(wheelHold.update(4050, true, false, false, NativeInventoryMode::WeaponWheel, false, true) == 2);
+        CHECK(wheelHold.update(4250, true, false, false, NativeInventoryMode::WeaponWheel, false, true) == 0);
+
+        NativeInventoryHudOwnership trunk;
+        CHECK(trunk.update(5000, true, false, true, NativeInventoryMode::TrunkStorage, false, true) == 2);
+        CHECK(trunk.update(5050, true, false, true, NativeInventoryMode::TrunkStorage, true, true) == 2);
+        CHECK(trunk.update(5100, true, false, false, NativeInventoryMode::TrunkStorage, true, true) == 2);
+        CHECK(trunk.update(8000, true, false, false, NativeInventoryMode::TrunkStorage, true, true) == 2);
+        CHECK(trunk.update(8050, true, false, false, NativeInventoryMode::TrunkStorage, true, false) == 0);
+
+        ScopedFocusPolicy pol{0x12345678u, 0x022D0910u};
+        CHECK(pol.mayRedirectScript(2, false, 1000, 900, IsolationStatus::Isolated, 0x12345678u));
+        CHECK(!pol.mayRedirectScript(2, false, 1000, 900, IsolationStatus::Isolated, 0xDEADBEEFu));
+        CHECK(!pol.mayRedirectScript(2, true, 1000, 900, IsolationStatus::Isolated, 0x12345678u));
+        CHECK(!pol.mayRedirectScript(2, false, 1400, 1000, IsolationStatus::Isolated, 0x12345678u));
+        CHECK(pol.mayRedirectHudCaller(2, false, 1000, 900, IsolationStatus::Isolated, 0x022D0910u));
+        CHECK(!pol.mayRedirectHudCaller(2, false, 1000, 900, IsolationStatus::Isolated, 0x01F68E30u));
     }
     std::puts("DUO gameplay tests passed");
 }

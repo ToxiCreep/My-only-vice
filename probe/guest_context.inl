@@ -78,6 +78,16 @@ if (!available || (keyboardGuest && in.vehTogglePressed)) {
                 continue;
             }
         } else if (enter) in.interactHeld=true;
+    } else if (c.promptPickupId != 0u) {
+        c.hint=Hint::Pickup;
+        if (action) {
+            in.vehTogglePressed=false;
+            c.interactionHeld=in.interactHeld;
+            if (collectPromptPickup(c, tNow)) {
+                c.hint=Hint::None;
+                continue;
+            }
+        }
     } else if (partner && (!carHere || useDown)) {
         c.hint=Hint::Partner;
         if (enter) { in.vehTogglePressed=false; in.interactHeld=true; }

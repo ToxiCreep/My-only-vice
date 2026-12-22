@@ -11,6 +11,12 @@ inline constexpr std::uint32_t kCoopPedFlagMoving      = 1u << 6;
 inline constexpr std::uint32_t kCoopPedFlagAllowClimb  = 1u << 7;
 inline constexpr std::uint32_t kCoopPedFlagDriveMotion = 1u << 8;
 
+inline constexpr std::uint32_t kCoopPedFlagMelee = 1u << 9;
+inline constexpr std::uint32_t kCoopPedFlagGrapple = 1u << 10;
+inline constexpr std::uint32_t kCoopPedFlagGripAttack = 1u << 11;
+inline constexpr std::uint32_t kCoopPedFlagGripRelease = 1u << 12;
+inline constexpr std::uint32_t kCoopPedFlagPickup = 1u << 13;
+
 struct alignas(16) CoopPedControl {
     std::uint64_t pedLo;
     std::uint64_t pedHi;
@@ -29,6 +35,8 @@ inline constexpr std::int32_t kCoopPedApplied      = 1;
 inline constexpr std::int32_t kCoopPedJumpAccepted = 2; // bit 1 set when jumpPulse succeeded
 inline constexpr std::int32_t kCoopPedCrouched     = 4; // bit 2 set when native CPedMotionData stance is crouched
 inline constexpr std::int32_t kCoopPedStanceBusy   = 8; // bit 3 set while smooth stand<->crouch transition is playing
+
+inline constexpr std::int32_t kCoopPedSprintDenied = 16; // engine rejected sprint for the active guest
 
 struct alignas(16) CoopInteractFocus {
     std::uint64_t pedLo;

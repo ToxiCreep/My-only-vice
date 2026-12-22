@@ -37,11 +37,17 @@ if (p2.hint==Hint::None || p2.wheel.open) {
             return center;
         }
         if (hint==Hint::Partner) return Vec3{ppos.x,ppos.y,ppos.z+1.f};
+        if (hint==Hint::Pickup && finite(p2.promptPickupPos)) {
+            Vec3 pt=p2.promptPickupPos;
+            pt.z+=.26f;
+            return pt;
+        }
         if (hint==Hint::Use && p2.activityPoint) return p2.activityPoint;
         return {};
     }();
     const char* text=hint==Hint::Take ? "TOMAR VEHICULO" : board ? "SUBIR" : hint==Hint::Open ? "ABRIR" :
-        hint==Hint::Partner ? "TOMAR LA MANO" : boot ? "CERRAR" : "INTERACTUAR";
+        hint==Hint::Partner ? "TOMAR LA MANO" : hint==Hint::Pickup ? (p2.promptPickupText.empty() ? "RECOGER" : p2.promptPickupText.c_str()) :
+        boot ? "CERRAR" : "INTERACTUAR";
     bool nativeShown = false;
     if (hasNativePrompts && point && finite(*point)) {
         const std::uint32_t actionHash = board ? joaat("INPUT_ENTER") : joaat("INPUT_CONTEXT");

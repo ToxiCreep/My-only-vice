@@ -76,8 +76,39 @@ El historial identifica la última ejecución como `gemini-pro-orchestrator`. No
 - En `0x50A8B0` se prepara un objeto de 0x58 bytes, con vtable `0x61A50E0`, y se entrega a `0x50AD60`. Falta verificar el contrato de texto y la visibilidad para P2 antes de vincularlo a los prompts. `0x50B0B5` escribe el campo +0xBD0 durante la inicialización y no prueba que sea un lector de texto.
 - El wrapper HUD `0x44C27D0` carga un float y llama a `0x44EF330`. No se verificó que lea la opacidad del HUD. No usarlo como getter.
 
+## Estado actual — DUO 0.3.9 en Vodka 0.8.1 (21 dic 2026)
+
+- **Carpeta activa de mods (Vodka 0.8.1):** `F:\GTA VI\DUO Mods` (`ScriptHookVI.dll`, `shvi/plugins/GTA_VI_DUO.asi` **0.3.9** sin `LAB_PADS`, `shvi/input/SDL3.dll` con aislamiento `RB`/`LB`, y `duo-version.json` verificado 100% con `Check-DUO.ps1`).
+- **Respaldo intacto de 0.3.8:** `F:\GTA VI fork\respaldo-038-Mods`.
+- **Workspace de compilación y laboratorio aislado (`0.3.9`):** `F:\GTA VI fork\duo-combat-231638` (`C26\hookbuild` para `ScriptHookVI.dll`, `C26\build` para producción `GTA_VI_DUO.asi` + 4/4 `CTest`, `C26\sdlbuild` para `SDL3.dll`, `build` para sonda de laboratorio `--target story_probe`).
+- **Código fuente sincronizado:** `F:\GTA VI\My only vice\My-only-vice\probe`.
+
+### Hitos 1:1 nativos integrados y verificados en DUO 0.3.8 -> 0.3.9 (`game_scarlett_master.exe`, PE `1794606036`)
+
+1. **Recogida 1:1 nativa de objetos del mundo para P2 (Prioridad 3, `0.3.9`):**
+   - `shvi::world_get_all(SHVI_ENTITY_OBJECT, ...)` sufre límite de pool de referencias de script y omite pickups nuevos/altos.
+   - **Solución 1:1 en `coop_ped_bridge.inl` (`VI_COOP_SCAN_PICKUP` / `VI_COOP_COLLECT_PICKUP`):**
+     - Escanea directamente el pool nativo `g_CPickupCompPool` (`RVA 0xAAD4560`, estructura RAGE pool estándar: `+0x00 base`, `+0x08 elemSize`, `+0x0C capacity`, `+0x28 flagsArr`, `+0x30 liveMask`).
+     - Decodifica posiciones empaquetadas por sector de 64 m (`entity + 0x70`: `{lx, ly, lz, int16 sectorX, int16 sectorY}`) mediante la rutina AVX nativa `DecodeWorldPos` (`RVA 0x4DC3790`).
+     - Omite armas equipadas en peds usando `GetAttachParent` (`RVA 0x4DE6230`) mientras permite objetos apoyados en mesas/props (`type == 4`).
+     - Recoge directo al `CInventory` propio de P2 (`0xA1xxxxxx`) vía `CPickupComp::CollectSwap` (`RVA 0x3AFBC30`), `CPickupComp::GiveRewards` (`RVA 0x3AFB550`) y `CPickupComp::ConsumeAndCleanup` (`RVA 0x3AFB710`), más helpers `GetObjPickupComp` (`0x0ADFB80`), `GetPickupComp2` (`0x4FA4A90`), `GetPickupReward` (`0x047CB80`), `GetPickupItemHash` (`0x0D154F0`), `IsWeaponPickupData` (`0x0D15840`) y `GetObjDisplayName` (`0x2FF4F50`).
+     - Prompt 3D nativo (`[Y] RECOGER <NOMBRE>`), suprime abordaje de vehículos cuando hay pickup en rango, **0-delta estricto en P1 (`0xC0000003`)**, consumo/limpieza nativa del objeto del suelo (`live35 -> live34`) y auto-equipe para armas recogidas.
+     - *Nota de alcance:* compras en mostradores/tiendas (café/consumibles vía scripts en `script.rpf`) quedan para fase posterior sobre `VI_COOP_INTERACT_FOCUS`.
+2. **Combate desarmado `X` y agarre 1:1 nativo `R2` (Prioridad 1, `0.3.9`):**
+   - Hooks `IsPlayerControlledPedDetour` (`RVA 0x52CD3A0`), `SelectPlayerMeleeDetour` (`RVA 0x46395C0`), `IsPlayerPedAlt` (`RVA 0x4DA28F0` acotado en `0x1A707A4`) y `CActionManager` (`RVA 0x5A966B0`) sobre el `CControl` virtual de P2 con buffer circular de 12 bytes.
+   - `kActAim` + `kActGrapple` activos al agarrar con `R2` y `kActGripRelease` con pulso `edge=true` al soltar, eliminando estrangulamiento residual de IA tras soltar `R2`.
+3. **Aislamiento de cambio rápido `RB`/`LB` de P2 (Prioridad 2, Astra / `0.3.9`):**
+   - Integrado en `shvi/input/SDL3.dll`, `coop_input_bridge.*` y `story_probe.cpp` (evita que `RB`/`LB` de P2 interfieran con P1).
+4. **Crímenes compartidos y grupo de relación de P2 (Prioridad 4, `0.3.9`):**
+   - Hook `ReportCrimeEventDetour` (`RVA 0x1DD72B0`) que reatribuye el handle de P2 al de P1 en eventos de crimen reportados, más sincronización de grupo de relación (`group6f0783f5/6f0783f5`).
+5. **Base conservada intacta desde `0.3.8`:**
+   - Conducción 0-drift (`coop_vehicle_bridge.inl`).
+   - Cadencia de disparo 1:1 nativa (`CFiringPattern::WantsToFire` + `m_fTimeBetweenShots`) y foco `1.000`.
+   - Rueda nativa de P2 en `LB` (`ARMAS | OBJETOS`) con inventario `0xA1xxxxxx` y consumibles (Medicina/Adrenalina) independientes de P1.
+   - Ícono de ventana "GTA VI PC" + Discord Rich Presence integrados.
+
 ## Estado completado (14 dic 2026) y pendientes
 1. **[T1] COMPLETADO (`20249c9`):** puente 1:1 `VI_COOP_PED_CONTROL` (`coop_ped_bridge.inl` + `coop_ped_view.h`) con `g_p2ControlBuf` virtual (`0x38C0`), hooks `IsLocalPlayer` (`0x527F5C0`), `CPedIntelligence::ProcessTasks` (`0x2DB5BC0`) y `PedInputUpdate` (`0x04D8000`), salto/trepado nativo `0x0BC11E0`/`0x40D8EE0` (14/15 en matriz original, 23/26 no-ragdoll, 0 crashes), crouch estable, sprint L3 y combate/apuntado libre mejorado.
 2. **[T2] COMPLETADO (`9dc44b8`):** puente `VI_COOP_INTERACT_FOCUS` sobre wrappers no-VEX `PLAYER_PED_ID` (`0x4504480`) y `GET_PLAYER_PED` (`0x45013E0`) solo en scripts del juego (`!t_inPluginTick`, lease 350 ms), menú de coche por asiento real, radio (`SKIP_RADIO_FORWARD`, bit 16), cajuela independiente de P1 y `GET_SCENARIO_POINTS_IN_AREA` blindado. Se confirmó que `_UI_PROMPT_REGISTER_BEGIN` (`0x44FBAD0`) dereferencia TLS `+0x1478` en `0x0D3B915` (nulo en ticks de plugin con contexto `none`), por lo que se mantiene el prompt 3D proyectado con 0 fallos SEH.
 3. **[T3] COMPLETADO:** lectura nativa `VI_COOP_P1_HUD_HIDDEN` sobre `[0x1474FC260] + 0x460` + seguimiento de actividad del HUD de P1 para sincronizar `HudFade`, toggle `Municion P2` (`Infinita` / `Persistente`) en menú F9 persistido en `duo-input.cfg` con contador `clip/reserva`, y verificación segura de `player_lucia` (`Z=2500`).
-4. **[T4] Pendiente:** renombrado/empaquetado final `My-only-vice` y pruebas con 2 mandos físicos (Parsec). Conducción ya validada; no re-probar salvo cambios en `coop_vehicle_bridge.inl`.
+4. **[Pendiente tras 0.3.9]:** pruebas en vivo con 2 mandos físicos / Parsec sobre `F:\GTA VI\DUO Mods` (`0.3.9`), interacciones de compras en tiendas para P2 (café/snacks vía `script.rpf` + `VI_COOP_INTERACT_FOCUS`) y cambio de personaje a Cal después de v1.0.

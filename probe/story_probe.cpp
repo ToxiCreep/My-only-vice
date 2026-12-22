@@ -96,6 +96,8 @@ constexpr std::uint16_t kXInputA             = 0x1000;
 constexpr std::uint16_t kXInputB             = 0x2000;
 constexpr std::uint16_t kXInputX             = 0x4000;
 constexpr std::uint16_t kXInputY             = 0x8000;
+// P1 MoveLR in build 1794606036, measured at the native processor input.
+constexpr std::int16_t kNativeSteerDeadzone = 6750;
 constexpr std::int16_t  kXInputLeftDeadzone  = 7849;
 constexpr std::int16_t  kXInputRightDeadzone = 8689;
 constexpr std::uint8_t  kXInputTriggerThresh = 30;
@@ -273,6 +275,7 @@ struct XInputLoader {
 struct CloneInput {
     float moveFwd = 0.0f;
     float moveRight = 0.0f;
+    bool aimModeDown = false;
     float aimRight = 0.0f;
     float aimUp = 0.0f;
     float throttle = 0.0f;
@@ -280,6 +283,7 @@ struct CloneInput {
     float steer = 0.0f;
     bool walk = false;
     bool sprint = false;
+    bool jog = false;
     bool aim = false;
     bool fire = false;
     bool weaponCyclePressed = false;
@@ -317,9 +321,7 @@ struct CloneSlot {
     bool wasMoving = false;
     bool wasCrouchedMoving = false;
     bool wasSprinting = false;
-    bool sprintLatched = false;
-    bool prevSprintBtn = false;
-    std::uint64_t sprintIdleSinceMs = 0;
+    duo::GaitInput gait;
     std::uint64_t vehMenuGraceUntilMs = 0;
     bool wasInVeh = false;
     bool wasAiming = false;
@@ -330,6 +332,14 @@ struct CloneSlot {
     bool interactFocusActive = false;
     std::int32_t nativePromptMain = 0;
     std::int32_t nativePromptSub = 0;
+    duo::CloseInput closeInput;
+    bool requestedGrapple=false;
+    std::uint64_t closeUntil=0;
+    Ref closeTarget{};
+    bool freeAim = false, modeHeld = false;
+    bool footFire=false, shotActive=false;
+    duo::FootTrigger trigger{};
+    std::uint32_t aimWeapon=0;
     float freeAimYaw = 0.0f;
     float freeAimPitch = 0.0f;
     std::uint64_t freeAimAt = 0;
@@ -337,6 +347,16 @@ struct CloneSlot {
     int lastDriveAction = -1;
     duo::Steering steering;
     duo::CarControls carControls;
+    duo::VehicleMenuOwnership vehicleMenuOwnership;
+    duo::GuestShoulder leftShoulder, rightShoulder;
+    std::uint32_t quickWeapon=0;
+    duo::NativeInventoryHudOwnership invHudOwnership;
+    bool invHudActive = false;
+    bool prevInvHudActive = false;
+    duo::IsolationStatus invIsolation = duo::IsolationStatus::MissingPedOrId;
+    std::int32_t nativeInvId = duo::kInvalidInventoryId;
+    Ref menuVehicle{};
+    InputDevice menuDevice=InputDevice::None, menuPrimary=InputDevice::None;
     Ref controlVehicle{};
     std::uint64_t walkAt=0;
     float walkHeading=0, walkBlend=0;
@@ -352,15 +372,25 @@ struct CloneSlot {
     std::uint64_t leavePendingUntilMs = 0;
     std::uint64_t exitGraceUntilMs = 0;
     duo::Jump jump;
+    duo::Traversal traversal;
     duo::Flick flick;
     duo::Wheel wheel;
     duo::HudFade hudFade;
     bool vehicleLock = false;
     Vec3 reticle{};
     Ref promptCar{};
+    std::uint32_t promptPickupId = 0;
+    Vec3 promptPickupPos{};
+    std::uint32_t promptPickupHash = 0;
+    std::uint32_t promptPickupLabel = 0;
+    std::uint32_t promptPickupFlags = 0;
+    std::uint32_t pickupPoolLive = 0;
+    bool promptPickupWeapon = false;
+    std::string promptPickupText{};
+    std::uint64_t pickupCooldownUntil = 0;
     std::optional<Vec3> activityPoint;
     std::uint64_t promptScanAt = 0;
-    enum class Hint { None, Board, Take, Open, Close, Storage, Partner, Use, Leave, Unavailable };
+    enum class Hint { None, Board, Take, Open, Close, Storage, Partner, Pickup, Use, Leave, Unavailable };
     Hint hint=Hint::None;
     Hint nativePromptHint=Hint::None;
     Ref heldBoot{};
@@ -384,9 +414,7 @@ struct CloneSlot {
     std::uint64_t lastAimTaskMs = 0;
     std::uint64_t lastAimSwitchMs = 0;
     std::uint64_t lastPickupCheckMs = 0;
-    Vec3 lastAimGo{};
     Vec3 lastAimTarget{};
-    bool lastAimWalking = false;
     Ref lastAimLock{};
     Ref targetVeh{};
     int targetSeat = -2;
@@ -427,7 +455,7 @@ std::atomic<bool> g_reqStealSkin2{false};
 std::atomic<bool> g_reqStealSkin3{false};
 bool g_keyboardRegistered = false;
 
-constexpr std::uint32_t kVkF8 = 0x77u, kVkF9 = 0x78u;
+constexpr std::uint32_t kVkF8 = 0x77u, kVkF12 = 0x7Bu;
 
 struct CoopHotkey {
     std::uint32_t key;
@@ -443,7 +471,7 @@ CoopHotkey g_hotkeys[]{
     {'3', g_reqDelete, true},
     {'6', g_reqToggleCam, true},
     {kVkF8, g_reqToggleMenu, false},
-    {kVkF9, g_reqToggleMenu, false},
+    {kVkF12, g_reqToggleMenu, false},
     {'7', g_reqCycleDev1, true},
     {'8', g_reqCycleDev2, true},
     {'9', g_reqCycleDev3, true},
@@ -614,7 +642,7 @@ void log_pos(const char* label, Vec3 v) {
 }
 
 bool accepts_hotkey(std::uint32_t key) {
-    if (key == kVkF8 || key == kVkF9) return key == (coop_input::NativeMode() ? kVkF9 : kVkF8);
+    if (key == kVkF8 || key == kVkF12) return key == (coop_input::NativeMode() ? kVkF12 : kVkF8);
     return key == '6' || !g_menuAvailable.load();
 }
 
@@ -690,6 +718,31 @@ constexpr auto kPublishCoopVehicle = shvi::sdk::EngineHash("VI_COOP_VEHICLE_CONT
 constexpr auto kPublishCoopPed = shvi::sdk::EngineHash("VI_COOP_PED_CONTROL");
 constexpr auto kPublishCoopInteractFocus = shvi::sdk::EngineHash("VI_COOP_INTERACT_FOCUS");
 constexpr auto kQueryP1HudHidden = shvi::sdk::EngineHash("VI_COOP_P1_HUD_HIDDEN");
+constexpr auto kScanCoopPickup = shvi::sdk::EngineHash("VI_COOP_SCAN_PICKUP");
+constexpr auto kCollectCoopPickup = shvi::sdk::EngineHash("VI_COOP_COLLECT_PICKUP");
+
+struct CoopPickupScan {
+    std::uint64_t pedLo = 0;
+    std::uint64_t pedHi = 0;
+    float p1X = 0.f;
+    float p1Y = 0.f;
+    float p1Z = 0.f;
+    float maxRadius = 2.35f;
+    std::uint32_t autoCollect = 1;
+    std::uint32_t targetObjId = 0;
+    std::uint32_t found = 0;
+    std::uint32_t collected = 0;
+    std::uint32_t isWeapon = 0;
+    std::uint32_t isInteractive = 0;
+    std::uint32_t itemHash = 0;
+    std::uint32_t labelHash = 0;
+    std::uint32_t pickupFlags = 0;
+    std::uint32_t liveCount = 0;
+    float posX = 0.f;
+    float posY = 0.f;
+    float posZ = 0.f;
+    float dist = 0.f;
+};
 
 // Shared camera for the story player and the clone.
 struct CoopCamera {
@@ -1210,7 +1263,8 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
             in.aimUp      = ry;
             in.throttle   = static_cast<float>(gp.bRightTrigger) / 255.0f;
             in.brake      = static_cast<float>(gp.bLeftTrigger) / 255.0f;
-            in.steer      = lx;
+            in.steer      = normalize_stick(gp.sThumbLX,kNativeSteerDeadzone);
+            in.aimModeDown = (gp.wButtons & kXInputRightThumb) != 0;
             in.sprint     = (gp.wButtons & kXInputLeftThumb) != 0;
             in.aim        = gp.bLeftTrigger > 80;
             in.fire       = gp.bRightTrigger > 120;
@@ -1252,7 +1306,8 @@ CloneInput read_device_input(InputDevice dev, const XInputState padStates[4], co
             in.aimUp      = ry;
             in.throttle   = (b & (1u << 7)) ? 1.0f : 0.0f;
             in.brake      = (b & (1u << 6)) ? 1.0f : 0.0f;
-            in.steer      = lx;
+            in.steer      = normalize_u16_axis(ji.dwXpos,kNativeSteerDeadzone/32767.f);
+            in.aimModeDown = (b & (1u << 11)) != 0;
             in.sprint     = (b & (1u << 10)) != 0;
             in.aim        = (b & (1u << 6)) != 0;
             in.fire       = (b & (1u << 7)) != 0;
@@ -1717,6 +1772,47 @@ Ref update_aim_lock(Ref& currentLock, std::uint64_t& lastSwitchMs, Ref self, Vec
     return currentLock;
 }
 
+// End only the guest weapon request. Clearing the entire ped task tree
+// also tears down locomotion, reactions and any in-flight animations.
+void finish_guest_weapon(CloneSlot& c) {
+    if (!c.aimWeapon) return;
+    if (finite(c.lastAimTarget)) {
+        alignas(16) unsigned char request[0x70]{};
+        const int finish=1;
+        std::memcpy(request+0x20,&c.lastAimTarget,12);
+        std::memcpy(request+0x30,&c.lastAimTarget,12);
+        std::memcpy(request+0x40,&finish,4);
+        A::TASK_SHOOT_WITH_WEAPON(c.actor,shvi_p2u(request));
+    }
+    c.aimWeapon=0;
+    c.wasAiming=c.footFire=c.shotActive=false;
+    c.lastAimLock={};
+}
+
+// Keep the native aim request on the visible side of the first collision.
+// This changes neither the selected HUD target nor the weapon's ballistics.
+Vec3 guest_weapon_point(Ref actor,Vec3 origin,Vec3 target,bool hasRay) {
+    if (!hasRay || !valid(actor) || !finite(origin) || !finite(target)) return target;
+    origin.z+=.45f;
+    const float length=std::sqrt(dist_sq(origin,target));
+    if (!std::isfinite(length) || length<=.25f) return target;
+    const auto ray=A::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(origin,target,19,actor,7);
+    if (!ray) return target;
+    alignas(16) std::uint64_t hit[4]{},pos[4]{},normal[4]{},object[4]{};
+    if (A::GET_SHAPE_TEST_RESULT(ray,shvi_p2u(hit),shvi_p2u(pos),shvi_p2u(normal),shvi_p2u(object),false)!=2 ||
+        !hit[0]) return target;
+    Vec3 surface{};
+    std::memcpy(&surface,pos,3*sizeof(float));
+    if (!finite(surface)) return target;
+    const float travel=std::sqrt(dist_sq(origin,surface));
+    if (!std::isfinite(travel) || travel<=.25f || travel>length) return target;
+    const auto point=[&](float t) {
+        return Vec3{origin.x+(target.x-origin.x)*t,origin.y+(target.y-origin.y)*t,origin.z+(target.z-origin.z)*t};
+    };
+    if (dist_sq(surface,point(travel/length))>.01f) return target;
+    return point((travel-.02f)/length);
+}
+
 Vec3 target_aim_point(Ref target, bool hasHumanPed) {
     const Vec3 tp = A::GET_ENTITY_COORDS(target, true);
     if (!finite(tp)) return tp;
@@ -1783,39 +1879,72 @@ void fire_assisted_bullet(Ref shooter, std::uint32_t weaponHash, Vec3 aimPos,
     }
 }
 
+std::string format_pickup_prompt_label(std::uint32_t itemHash, bool isWeapon) {
+    if (isWeapon) {
+        if (itemHash != 0u) {
+            const char* name = weapon_display_name(itemHash);
+            if (name && std::strcmp(name, "Weapon") != 0 && std::strncmp(name, "Weapon ", 7) != 0) {
+                std::string s = "RECOGER ";
+                s += name;
+                const auto paren = s.find(" (");
+                if (paren != std::string::npos) s.resize(paren);
+                for (char& ch : s) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                return s;
+            }
+        }
+        return "RECOGER ARMA";
+    }
+    if (itemHash == joaat("CONSUMABLE_MEDICINE") || itemHash == joaat("MEDICINE") ||
+        itemHash == joaat("HEALTH_MEDICINE")) return "RECOGER MEDICINA";
+    if (itemHash == joaat("CONSUMABLE_ADRENALINE") || itemHash == joaat("ADRENALINE")) return "RECOGER ADRENALINA";
+    return "RECOGER OBJETO";
+}
+
 bool try_clone_ground_pickup(CloneSlot& c, Vec3 cpos, Ref player, Vec3 ppos,
-                             std::uint64_t now, bool hasPickupObjExist, bool hasIsAttached) {
-    if (!hasPickupObjExist || !valid(c.actor) || !finite(cpos)) return false;
-    if (now - c.lastPickupCheckMs < 250) return false;
+                             std::uint64_t now, bool hasPickupBridge, bool hasIsAttached,
+                             bool* outCollected = nullptr) {
+    (void)player;
+    (void)hasIsAttached;
+    if (outCollected) *outCollected = false;
+    if (!hasPickupBridge || !valid(c.actor) || !finite(cpos)) {
+        c.promptPickupId = 0;
+        return false;
+    }
+    if (now < c.pickupCooldownUntil) {
+        c.promptPickupId = 0;
+        return false;
+    }
+    if (now - c.lastPickupCheckMs < 90) {
+        return c.promptPickupId != 0;
+    }
     c.lastPickupCheckMs = now;
 
-    std::vector<Ref> objects(128);
-    const int n = shvi::world_get_all(SHVI_ENTITY_OBJECT, objects.data(), static_cast<int>(objects.size()));
-    Ref bestObj{};
-    float bestDist = 1.85f;
-    for (int i = 0; i < n && i < static_cast<int>(objects.size()); ++i) {
-        const Ref obj = objects[i];
-        if (!valid(obj) || !A::DOES_ENTITY_EXIST(obj) || !A::DOES_PICKUP_OBJECT_EXIST(obj)) continue;
-        if (hasIsAttached && A::IS_ENTITY_ATTACHED(obj)) continue;
-        const Vec3 op = A::GET_ENTITY_COORDS(obj, true);
-        if (!finite(op)) continue;
-        const float dz = std::fabs(op.z - cpos.z);
-        if (dz > 1.8f) continue;
-        const float dc = std::hypot(op.x - cpos.x, op.y - cpos.y);
-        if (dc > bestDist) continue;
-        if (finite(ppos)) {
-            const float dp = std::hypot(op.x - ppos.x, op.y - ppos.y);
-            if (dp < 1.35f && dp < dc) continue; // Protagonist is already picking this up
-        }
-        bestDist = dc;
-        bestObj = obj;
+    CoopPickupScan s{};
+    s.pedLo = c.actor.lo;
+    s.pedHi = c.actor.hi;
+    if (finite(ppos)) { s.p1X = ppos.x; s.p1Y = ppos.y; s.p1Z = ppos.z; }
+    s.maxRadius = 2.85f;
+    s.autoCollect = 1u;
+    const bool hit = shvi::invoke<std::int32_t>(kScanCoopPickup, &s) != 0;
+    c.pickupPoolLive = s.liveCount;
+    if (hit && s.collected) {
+        c.pickupCooldownUntil = now + 260;
+        c.promptPickupId = 0;
+        if (outCollected) *outCollected = true;
+        return true;
     }
-    if (!valid(bestObj)) return false;
-
-    if (!finite(ppos) || !valid(player)) return false;
-    // Let the game classify the pickup. Only measured ammo deltas are credited to P2.
-    A::SET_ENTITY_COORDS(bestObj, ppos, false, false, false, false, -1.0f);
-    return true;
+    if (hit && s.found && s.targetObjId != 0u) {
+        c.promptPickupId = s.targetObjId;
+        c.promptPickupPos = {s.posX, s.posY, s.posZ};
+        c.promptPickupHash = s.itemHash;
+        c.promptPickupLabel = s.labelHash;
+        c.promptPickupFlags = s.pickupFlags;
+        c.promptPickupWeapon = s.isWeapon != 0u;
+        c.promptPickupText = format_pickup_prompt_label(s.itemHash, c.promptPickupWeapon);
+        return true;
+    }
+    c.promptPickupId = 0;
+    return false;
 }
 
 int guest_clip_size(const CloneSlot& c,std::uint32_t id,bool hasMaxClip) {
@@ -2068,7 +2197,7 @@ struct GuestRide {
     duo::Time lastDriver = 0, deadline = 0, retry = 0, stableSince = 0;
     int seat = -1;
     unsigned attempts = 0;
-    duo::Time previousRecovery=0, lastRecovery=0;
+    duo::Time previousRecovery=0, lastRecovery=0, lostSince=0;
     bool confirmed = false, approaching = false;
 };
 
@@ -2124,10 +2253,12 @@ std::optional<GuestMotion> guest_motion(const CloneInput& in,bool crouched,
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(mag) ||
         mag<=.08f || x*x+y*y<.00001f) return std::nullopt;
     const float strength=std::min(mag,1.f);
-    const bool run=in.sprint && !in.walk && strength>.25f;
-    // Direct 1:1 CPedMotionData desired move blend: smooth analog walk/crouch (0.25..1.0)
-    // and full native sprint / crouch-sprint (3.0) with natural animation rate (1.0).
-    const float blend = run ? 3.0f : (0.25f + 0.75f * strength);
+    // Request the same gait as the primary ped. The engine owns acceleration.
+    float blend=.25f+.75f*strength;
+    if (!in.walk && strength>.25f) {
+        if (in.sprint) blend=3.f;
+        else if (in.jog) blend=2.f;
+    }
     return GuestMotion{wrap_rad(std::atan2(-x,y)), blend, 1.0f};
 }
 
@@ -2204,7 +2335,7 @@ void run(void*) {
     const bool canSuppressMenuControls = has("UI_DISABLE_MENU_CONTROLS");
     const auto requestPedOwner = shvi_engine_hash("VI_COOP_REQUEST_PED_OWNER");
     const bool canWaitForPedOwner = api->native_exists(requestPedOwner);
-    api->log(menuAvailable ? (coop_input::NativeMode() ? "DUO native: F9" : "DUO: F8") :
+    api->log(menuAvailable ? (coop_input::NativeMode() ? "DUO native: F12" : "DUO: F8") :
                              "story_probe: in-game menu requires the ScriptHook overlay");
     for (const auto name : {"PLAYER_PED_ID", "GET_ENTITY_COORDS", "SET_ENTITY_COORDS",
             "GET_ENTITY_MODEL", "DOES_ENTITY_EXIST", "GET_PLAYER_INDEX", "IS_PLAYER_PLAYING",
@@ -2240,6 +2371,9 @@ void run(void*) {
     const bool canSteer = hasGoStraight || has("TASK_GO_TO_COORD_ANY_MEANS");
     if (!canSteer) api->log("DUO: guest walking unsupported by runtime");
     const bool checkAir = has("IS_ENTITY_IN_AIR");
+    const bool canTraverse = has("TASK_CLIMB") && has("IS_PED_CLIMBING") &&
+        has("IS_PED_VAULTING") && has("START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE") &&
+        has("GET_SHAPE_TEST_RESULT");
     const bool checkSwim = has("IS_PED_SWIMMING"), checkClimb = has("IS_PED_CLIMBING");
     const bool reportsJump = has("IS_PED_JUMPING");
     const bool canHealth = has("GET_ENTITY_HEALTH") && has("GET_ENTITY_MAX_HEALTH");
@@ -2266,9 +2400,13 @@ void run(void*) {
     const bool hasVehTempAction = has("TASK_VEHICLE_TEMP_ACTION");
     const bool hasSteerBias     = has("SET_VEHICLE_STEER_BIAS");
     const bool hasCheatPower    = has("SET_VEHICLE_CHEAT_POWER_INCREASE");
+    const bool hasEntitySpeed = has("GET_ENTITY_SPEED");
     const bool hasVehFwdSpeed   = has("SET_VEHICLE_FORWARD_SPEED");
     const bool hasGetSeat       = has("GET_PED_IN_VEHICLE_SEAT");
     const bool hasAspect = has("_GET_ASPECT_RATIO");
+    const bool hasInvId = has("_INVENTORY_GET_INVENTORY_ID_FROM_PED");
+    const bool hasInvValid = has("_INVENTORY_GET_INVENTORY_IS_VALID");
+    const bool hasUiAppAny = api->native_init != nullptr && has("_CLOSE_ALL_UIAPPS");
     const bool hasSeatFree      = has("IS_VEHICLE_SEAT_FREE");
     const bool hasMaxPass       = has("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS");
     const bool hasEntering      = has("GET_VEHICLE_PED_IS_ENTERING") && has("GET_SEAT_PED_IS_TRYING_TO_ENTER");
@@ -2317,7 +2455,12 @@ void run(void*) {
     const bool hasShootIgnore   = has("SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY");
     const bool hasHeldWpn       = has("_GET_PED_CURRENT_HELD_WEAPON");
     const bool hasAimWalkTask   = has("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD");
-    const bool hasCombatPed     = has("TASK_COMBAT_PED");
+    const bool hasFootWeapon = has("TASK_SHOOT_WITH_WEAPON");
+    const bool checkGun=has("IS_WEAPON_A_GUN");
+    const bool hasUnarmed=has("_GET_DEFAULT_UNARMED_WEAPON_HASH");
+    const bool hasCloseCombat = has("IS_ENTITY_VISIBLE") && hasForward && hasClearTask && hasIsDead && hasInVeh &&
+        has("IS_PED_HUMAN") && has("HAS_ENTITY_CLEAR_LOS_TO_ENTITY") && has("TASK_MELEE") &&
+        has("GET_PED_IS_GRAPPLING") && has("IS_PED_RUNNING_MELEE_TASK") && has("IS_PED_IN_MELEE_COMBAT");
     const bool hasVehAimCoord   = has("TASK_VEHICLE_AIM_AT_COORD");
     const bool hasVehAimPed     = has("TASK_VEHICLE_AIM_AT_PED");
     const bool hasBestWpn       = has("GET_BEST_PED_WEAPON");
@@ -2328,6 +2471,9 @@ void run(void*) {
     const bool hasPlayerFreeAim = has("IS_PLAYER_FREE_AIMING");
     const bool hasAimCamActive  = has("IS_AIM_CAM_ACTIVE");
     const bool hasPedShooting   = has("IS_PED_SHOOTING");
+    const bool hasPedReloading  = has("IS_PED_RELOADING");
+    const bool hasNativeTrigger = hasPedShooting && has("_SHOOT_TRIGGER_AT_COORDS") &&
+                                  has("IS_PED_WEAPON_READY_TO_SHOOT");
     const bool hasDisableControl= has("DISABLE_CONTROL_ACTION");
     const bool hasDisableFiring = has("DISABLE_PLAYER_FIRING");
     const bool hasIsRagdoll     = has("IS_PED_RAGDOLL");
@@ -2335,6 +2481,7 @@ void run(void*) {
     const bool hasSetCtrlVal    = has("SET_CONTROL_VALUE_NEXT_FRAME");
     const bool hasTargetMode    = has("SET_PLAYER_TARGETING_MODE");
     const bool hasScreenCoord   = has("GET_SCREEN_COORD_FROM_WORLD_COORD");
+    const bool wheelRay = has("START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE") && has("GET_SHAPE_TEST_RESULT");
     const bool hasLos           = has("HAS_ENTITY_CLEAR_LOS_TO_ENTITY");
     const bool hasPickupObjExist= has("DOES_PICKUP_OBJECT_EXIST");
     const bool hasIsAttached    = has("IS_ENTITY_ATTACHED");
@@ -2342,50 +2489,9 @@ void run(void*) {
     const bool hasSetMission    = has("SET_ENTITY_AS_MISSION_ENTITY");
     const bool hasNoLongerNeed  = has("SET_ENTITY_AS_NO_LONGER_NEEDED");
     const bool hasGetPersChar   = has("VI_GET_PERSISTENT_CHARACTER");
-    // Read only the model. Never move or despawn a story actor.
-    const auto lucia_model = [&](Ref lead) -> trainer::ModelKey {
-        auto validModel = [&](trainer::ModelKey model) {
-            return model && has("IS_MODEL_A_PED") && trainer::ModelQuery("IS_MODEL_A_PED", model);
-        };
-        if (has("VI_GET_PLAYER_CHARACTER_HASH")) {
-            auto who = (std::uint32_t)A::VI_GET_PLAYER_CHARACTER_HASH(A::GET_PLAYER_INDEX());
-            if (who == joaat("lucia") || who == joaat("player_lucia")) return trainer::ModelOf(lead);
-            if ((who == joaat("jason") || who == joaat("player_jason")) && has("VI_GET_SECONDARY_PLAYER_PED")) {
-                auto other = A::VI_GET_SECONDARY_PLAYER_PED();
-                if (valid(other) && A::DOES_ENTITY_EXIST(other)) return trainer::ModelOf(other);
-            }
-        }
-        for (auto id : {0xD058819Fu, 0x2FE5AF54u}) {
-            if (hasGetPersChar && has("_GET_PERSCHAR_PED_INDEX") && has("_IS_PERSISTENT_CHARACTER_VALID")) {
-                Ref pc = A::VI_GET_PERSISTENT_CHARACTER(id);
-                if (valid(pc) && A::_IS_PERSISTENT_CHARACTER_VALID(pc)) {
-                    Ref ped = A::_GET_PERSCHAR_PED_INDEX(pc);
-                    if (valid(ped) && A::DOES_ENTITY_EXIST(ped)) return trainer::ModelOf(ped);
-                }
-            }
-            if (has("_GET_PERSCHAR_MODEL_NAME")) {
-                auto key = shvi::invoke<std::uint64_t>(shvi::sdk::EngineHash("_GET_PERSCHAR_MODEL_NAME"), id);
-                if (validModel(key)) return key;
-            }
-        }
-        return 0;
-    };
-
-    constexpr trainer::ModelKey kCalModel = 0x78B26FDE46360CD8ull; // cs_cal
-    const auto fallback_guest_model = [&](Ref lead) -> trainer::ModelKey {
-        auto validModel = [&](trainer::ModelKey model) {
-            return model && has("IS_MODEL_A_PED") && trainer::ModelQuery("IS_MODEL_A_PED", model);
-        };
-        bool playingJason = false;
-        if (has("VI_GET_PLAYER_CHARACTER_HASH")) {
-            auto who = (std::uint32_t)A::VI_GET_PLAYER_CHARACTER_HASH(A::GET_PLAYER_INDEX());
-            playingJason = (who == joaat("jason") || who == joaat("player_jason"));
-        }
-        // When story Lucia is not available in the current chapter and P1 is Jason, use Cal (cs_cal).
-        if (playingJason && validModel(kCalModel)) return kCalModel;
-        return lucia_model(lead);
-    };
-
+    // player_story000_00 in build 1794606036. Use the 64-bit model key,
+    // independent of P1, chapter and the current secondary story actor.
+    constexpr trainer::ModelKey kLuciaModel = 0x6B13B6B43F959856ull;
     trainer::ModelKey spawnModel = 0;
     trainer::ModelKey streamingModel = 0;
     duo::Time streamingSince = 0;
@@ -2403,6 +2509,7 @@ void run(void*) {
     const bool hasDirectPedCtrl = api->native_exists(kPublishCoopPed);
     const bool hasInteractFocus = api->native_exists(kPublishCoopInteractFocus);
     const bool hasP1HudHidden = api->native_exists(kQueryP1HudHidden);
+    const bool hasPickupBridge = api->native_exists(kScanCoopPickup) && api->native_exists(kCollectCoopPickup);
     const bool hasSkipRadio = has("SKIP_RADIO_FORWARD");
     const bool hasVehRadio = has("DOES_PLAYER_VEH_HAVE_RADIO");
     // _UI_PROMPT_REGISTER_BEGIN (0x44FBAD0) dereferences TLS script thread (+0x1478) at 0x0D3B915,
@@ -2460,8 +2567,16 @@ void run(void*) {
         if (hasSetMission && !c.usesNpcAppearance) A::SET_ENTITY_AS_MISSION_ENTITY(ped,true,true);
         return delete_clone(ped);
     };
-    const auto lock_clone_ai = [&](Ref ped,Ref,bool=false) {
-        if (hasBlockAI && ownedGuest(ped)) A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped,true);
+    const auto lock_clone_ai = [&](Ref ped, Ref lead, bool = false) {
+        if (!ownedGuest(ped)) return;
+        if (hasBlockAI) A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(ped, true);
+        if (hasGetRelGroup && hasSetRelGroup && valid(lead)) {
+            const auto p1Rel = A::GET_PED_RELATIONSHIP_GROUP_HASH(lead);
+            if (p1Rel != 0u && A::GET_PED_RELATIONSHIP_GROUP_HASH(ped) != p1Rel) {
+                A::SET_PED_RELATIONSHIP_GROUP_HASH(ped, p1Rel);
+                if (hasSetRelDef) A::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(ped, p1Rel);
+            }
+        }
     };
     while (!valid(player = A::PLAYER_PED_ID()) || !A::IS_PLAYER_PLAYING(A::GET_PLAYER_INDEX()) ||
            (hasGameplayView && !A::IS_GAMEPLAY_CAM_RENDERING()) ||
@@ -2584,19 +2699,37 @@ void run(void*) {
         }
     }
     std::uint64_t saveAt = 0, syncAt = 0, grantAt = 0;
-    std::map<duo::Key,int> beforePickup;
-    auto syncInventory = [&] {
-        auto weapons = collect_ped_weapons(player, hasHasWeapon, hasGetCurWpn, hasBestWpn, hasHeldWpn);
+    auto queryPedInventoryBinding = [&](Ref ped, std::uint32_t syntheticEntityId) -> duo::PedInventoryBinding {
+        duo::PedInventoryBinding bind{};
+        if (!valid(ped) || !hasInvId) return bind;
+        bind.pedEntityId = syntheticEntityId;
+        bind.inventoryId = A::_INVENTORY_GET_INVENTORY_ID_FROM_PED(ped);
+        bind.inventoryValid = hasInvValid
+            ? A::_INVENTORY_GET_INVENTORY_IS_VALID(bind.inventoryId)
+            : (bind.inventoryId != duo::kInvalidInventoryId && bind.inventoryId != 0);
+        return bind;
+    };
+    auto syncGuestInventoryFromPed = [&](CloneSlot& c) {
+        if (!valid(c.actor)) return;
+        const auto hands = hasUnarmed ? A::_GET_DEFAULT_UNARMED_WEAPON_HASH(c.actor) : 0u;
+        auto weapons = collect_ped_weapons(c.actor, hasHasWeapon, hasGetCurWpn, hasBestWpn, hasHeldWpn);
         for (auto id : weapons) {
-            if (guest.pools.count(id)) continue;
-            auto pool = readPool ? A::GET_PED_AMMO_TYPE_FROM_WEAPON(player,id) : 0;
+            if (id == hands) continue;
+            auto pool = readPool ? A::GET_PED_AMMO_TYPE_FROM_WEAPON(c.actor, id) : 0;
             if (!pool && hasRecAmmo) pool = A::_GET_AMMO_RECOMMENDED_TYPE_FOR_WEAPON(id);
             const bool melee = id == 0xED6E6008u || (hasWpnGroup && A::GET_WEAPONTYPE_GROUP(id) == joaat("GROUP_MELEE"));
-            int count = pool && readAmmo ? A::GET_PED_AMMO_BY_TYPE(player,pool) : 0;
-            guest.add(id, melee ? 0 : (pool ? pool : id), count);
+            int count = pool && readAmmo ? A::GET_PED_AMMO_BY_TYPE(c.actor, pool) : 0;
+            if (!guest.pools.count(id)) {
+                guest.add(id, melee ? 0 : (pool ? pool : id), count);
+            } else if (!melee && pool && readAmmo && guest.ammo.count(pool) && guest.ammo[pool] != count) {
+                guest.ammo[pool] = std::clamp(count, 0, 9999);
+                guest.dirty = true;
+            }
         }
     };
     auto equip = [&](CloneSlot& c, duo::Key id, std::uint64_t now) {
+        const auto unarmed=hasUnarmed ? A::_GET_DEFAULT_UNARMED_WEAPON_HASH(c.actor) : 0u;
+        if (id==unarmed) id=0;
         if (id && !guest.pools.count(id)) return;
         if (guest.selected != id) { guest.selected = id; guest.dirty = true; }
         c.lastEquippedWeapon = id;
@@ -2606,17 +2739,84 @@ void run(void*) {
             for (const auto& lo : kCloneLoadouts) if (lo.fallbackWeaponHash == id) loadout = lo.loadoutHash;
             arm_clone(c,true,loadout);
         }
-        if (hasSetWeapon) A::SET_CURRENT_PED_WEAPON(c.actor,id ? id : joaat("WEAPON_UNARMED"),true,0,false,false,4);
+        if (hasSetWeapon) {
+            A::SET_CURRENT_PED_WEAPON(c.actor,id ? id : (unarmed ? unarmed : joaat("WEAPON_UNARMED")),true,0,false,false,4);
+        }
         c.pendingEquipUntilMs = id ? now + 3200 : 0;
         grantAt = now + 240;
     };
-    duo::Time pickupAt = 0;
+    auto initGuestInventory = [&](CloneSlot& c, std::uint64_t now) {
+        const auto p1Bind = queryPedInventoryBinding(player, 1u);
+        const auto p2Bind = queryPedInventoryBinding(c.actor, sameOccupant(player, c.actor) ? 1u : 2u);
+        c.invIsolation = duo::validateP2InventoryIsolation(p1Bind, p2Bind);
+        c.nativeInvId = p2Bind.inventoryId;
+        {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "DUO: P2 native inventory init (p1=0x%08X p2=0x%08X valid=%d status=%d)",
+                          static_cast<unsigned>(p1Bind.inventoryId), static_cast<unsigned>(p2Bind.inventoryId),
+                          int(p2Bind.inventoryValid), static_cast<int>(c.invIsolation));
+            api->log(msg);
+        }
+        if (guest.owned.empty()) {
+            syncGuestInventoryFromPed(c);
+            if (guest.owned.empty() && hasGiveWpnCol) {
+                // Independent P2 starter kit directly on c.actor (never mirrored from P1).
+                arm_clone(c, true, 0x93FDDD81u); // Rifle
+                arm_clone(c, true, 0xC9EF4BC7u); // Pistol
+                syncGuestInventoryFromPed(c);
+            }
+            if (!guest.owned.empty()) equip(c, guest.owned.front(), now);
+        } else {
+            for (auto id : guest.owned) {
+                if (hasGiveWpnCol && (!hasHasWeapon || !A::HAS_PED_GOT_WEAPON(c.actor, id, 0, false))) {
+                    auto loadout = loadout_for_weapon_group(id, hasWpnGroup);
+                    for (const auto& lo : kCloneLoadouts) if (lo.fallbackWeaponHash == id) loadout = lo.loadoutHash;
+                    arm_clone(c, true, loadout);
+                }
+                if (hasSetAmmoByType && guest.pools.count(id) && guest.remaining(id) >= 0 && guest.pools.at(id) != id) {
+                    A::SET_PED_AMMO_BY_TYPE(c.actor, guest.pools.at(id), guest.remaining(id), 0);
+                }
+            }
+            equip(c, guest.selected, now);
+        }
+    };
     auto collectPickup = [&](CloneSlot& c,Vec3 pos, Vec3 lead, duo::Time now) {
-        if (pickupAt || !try_clone_ground_pickup(c,pos,player,lead,now,hasPickupObjExist,hasIsAttached)) return;
-        beforePickup.clear();
-        if (readAmmo) for (auto [pool,count] : guest.ammo)
-            beforePickup[pool] = A::GET_PED_AMMO_BY_TYPE(player,pool);
-        pickupAt = now + 500;
+        bool collected = false;
+        (void)try_clone_ground_pickup(c,pos,player,lead,now,hasPickupBridge,hasIsAttached,&collected);
+        if (collected) syncGuestInventoryFromPed(c);
+    };
+    auto collectPromptPickup = [&](CloneSlot& c, duo::Time now) -> bool {
+        if (!hasPickupBridge || !valid(c.actor) || c.promptPickupId == 0u) {
+            c.promptPickupId = 0;
+            return false;
+        }
+        CoopPickupScan s{};
+        s.pedLo = c.actor.lo;
+        s.pedHi = c.actor.hi;
+        s.targetObjId = c.promptPickupId;
+        const bool ok = shvi::invoke<std::int32_t>(kCollectCoopPickup, &s) != 0 && s.collected != 0;
+        c.promptPickupId = 0;
+        c.pickupCooldownUntil = now + 350;
+        if (!ok) return false;
+        syncGuestInventoryFromPed(c);
+        if (s.isWeapon && s.itemHash != 0u) {
+            if (hasSetWeapon && hasHasWeapon && A::HAS_PED_GOT_WEAPON(c.actor, s.itemHash, 0, false)) {
+                A::SET_CURRENT_PED_WEAPON(c.actor, s.itemHash, true, 0, false, false, 4);
+            }
+            c.lastEquippedWeapon = s.itemHash;
+            c.weaponIdx = 0;
+            c.clipWeapon = s.itemHash;
+            c.clipAmmoLeft = guest_clip_size(c, s.itemHash, hasMaxClip);
+            if (guest.selected != s.itemHash) {
+                guest.selected = s.itemHash;
+                guest.dirty = true;
+            }
+        }
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "DUO pickup: P2 collected objId=0x%08X item=0x%08X wpn=%u flags=0x%08X",
+                      s.targetObjId, s.itemHash, s.isWeapon, s.pickupFlags);
+        api->log(msg);
+        return true;
     };
     std::uint64_t lastIdleCamPokeMs = 0;
     std::optional<AppearanceRequest> appearanceRequest;
@@ -2660,7 +2860,7 @@ void run(void*) {
 
         player = A::PLAYER_PED_ID();
         if (!valid(player) || !A::IS_PLAYER_PLAYING(A::GET_PLAYER_INDEX())) {
-            inputBridge.ShareVehicle(0);
+            inputBridge.ShareVehicle(0); inputBridge.OwnVehicleMenu(0,0);
             partnerCall.stop();
             removeUntil=0;
             if (!clones.empty() && clones.front().storyPartner) {
@@ -2793,13 +2993,13 @@ void run(void*) {
             if (hidden && !story && !release_actor(*it)) {
                 spawnFailed[0]=true;
                 set_status("No se pudo retirar a P2");
-                inputBridge.ShareVehicle(0);
+                inputBridge.ShareVehicle(0); inputBridge.OwnVehicleMenu(0,0);
                 it->hiddenSince=tNow;
                 ++it;
                 continue;
             }
             api->log(story ? "DUO: released story partner" : "DUO: guest unavailable");
-            ride = {}; boarding = {}; inputBridge.ShareVehicle(0);
+            ride = {}; boarding = {}; inputBridge.ShareVehicle(0); inputBridge.OwnVehicleMenu(0,0);
             release_direct_veh_control(*it, hasDirectVehCtrl);
             release_direct_ped_control(*it, hasDirectPedCtrl);
             release_interact_focus(*it, hasInteractFocus);
@@ -2992,7 +3192,7 @@ void run(void*) {
                         if (!hasInVeh || !hasGetVehUsing || !hasLeaveVeh || !A::IS_PED_IN_ANY_VEHICLE(player,false,false,true)) break;
                         Ref vehicle=A::GET_VEHICLE_PED_IS_USING(player,false);
                         if (!valid(vehicle) || !A::DOES_ENTITY_EXIST(vehicle)) break;
-                        ride={}; boarding={}; passengerEntry.redirect(false); inputBridge.ShareVehicle(0);
+                        ride={}; boarding={}; passengerEntry.redirect(false); inputBridge.ShareVehicle(0); inputBridge.OwnVehicleMenu(0,0);
                         p1LeavingUntil=tNow+3200;
                         menu.SetOpen(false);
                         A::TASK_LEAVE_VEHICLE(player,vehicle,0,Ref{},0,0);
@@ -3164,7 +3364,7 @@ void run(void*) {
                 g_menuOpen.store(menu.IsOpen());
                 if (menu.IsOpen()) {
                     if (canSuppressMenuControls && !menu.IsOnTestingPage()) shvi::vi::DisableMenuControls();
-                    shvi::ui::Submit(menuRenderer, menu.Layout());
+                    shvi::ui::Submit(menuRenderer, menu.Layout(hasAspect ? A::_GET_ASPECT_RATIO() : 16.f / 9.f, coop_input::NativeMode() ? "F12" : "F8"));
                 }
             }
         }
@@ -3397,24 +3597,114 @@ void run(void*) {
             }
         }
 
-        if (coop_input::NativeMode()) {
-            unsigned shared = 0;
-            const bool guestInVehForShare = !clones.empty() && !cloneInVehList.empty() && cloneInVehList.front();
-            const bool shareAllowed = (allInSameVeh || (hasInteractFocus && guestInVehForShare)) &&
-                !menuBlocksGameplay && !g_demoTarget && !clones.empty() && !clones.front().isDowned;
-            if (shareAllowed) {
-                const auto guest = clones.front().device;
-                const auto slot = std::find(kControllerSlots.begin(),kControllerSlots.end(),guest);
-                if (slot != kControllerSlots.end()) shared = 1u + static_cast<unsigned>(slot - kControllerSlots.begin());
-                else if (guest == InputDevice::Keyboard && key_down(0x25)) {
-                    // Left, Up, Down, Enter, Backspace. Only forward the vehicle UI chord.
-                    shared = 0x100u | (key_down(0x26) ? 0x200u : 0u) | (key_down(0x28) ? 0x400u : 0u)
-                                    | (key_down(0x0D) ? 0x800u : 0u) | (key_down(0x08) ? 0x1000u : 0u)
-                                    | (key_down(0x21) ? 0x2000u : 0u) | (key_down(0x22) ? 0x4000u : 0u);
-                }
+        const auto menuHeld = [&](InputDevice dev) {
+            if (dev==InputDevice::Keyboard) return key_down(0x25);
+            const auto it=std::find(kControllerSlots.begin(),kControllerSlots.end(),dev);
+            if (it==kControllerSlots.end()) return false;
+            const auto slot=static_cast<int>(it-kControllerSlots.begin());
+            return padConnected[slot] && (padStates[slot].Gamepad.wButtons&kXInputDpadLeft)!=0;
+        };
+        const auto lbHeld = [&](InputDevice dev) -> bool {
+            if (dev==InputDevice::Keyboard) return !key_down(0x11u) && key_down(kVkTab);
+            const auto it=std::find(kControllerSlots.begin(),kControllerSlots.end(),dev);
+            if (it!=kControllerSlots.end()) {
+                const auto slot=static_cast<int>(it-kControllerSlots.begin());
+                return padConnected[slot] && (padStates[slot].Gamepad.wButtons&kXInputLeftShoulder)!=0;
             }
-            inputBridge.ShareVehicle(shared);
+            const int dIdx = static_cast<int>(dev);
+            if (dIdx >= static_cast<int>(InputDevice::Joy0) && dIdx <= static_cast<int>(InputDevice::Joy3)) {
+                const int j = dIdx - static_cast<int>(InputDevice::Joy0);
+                return winmmPads[j].connected && (winmmPads[j].state.dwButtons & (1u << 4)) != 0;
+            }
+            return false;
+        };
+        const InputDevice menuPrimaryDevice=autoProtUsesKeyboard ? InputDevice::Keyboard : primaryPad;
+        const bool p1OpeningVehMenu=menuHeld(menuPrimaryDevice);
+        const bool p1HoldingLb=lbHeld(menuPrimaryDevice);
+        bool wheelForwarded=false, quickGuest=false;
+        unsigned shared=0, vehicleMenuOwner=0, invHudOwner=0;
+        if (coop_input::NativeMode() && !clones.empty()) {
+            auto& guest=clones.front();
+            const bool guestInVeh=!cloneInVehList.empty() && cloneInVehList.front();
+            const Ref car=guestInVeh && hasGetVehUsing ? A::GET_VEHICLE_PED_IS_USING(guest.actor,false) : Ref{};
+            const auto slot=std::find(kControllerSlots.begin(),kControllerSlots.end(),guest.device);
+            const auto deviceReady = [&](InputDevice dev) {
+                if(dev==InputDevice::Keyboard) return true;
+                const auto it=std::find(kControllerSlots.begin(),kControllerSlots.end(),dev);
+                return it!=kControllerSlots.end() && padConnected[it-kControllerSlots.begin()];
+            };
+            const bool eligible=deviceReady(menuPrimaryDevice) && deviceReady(guest.device) &&
+                guestInVeh && (allInSameVeh || hasInteractFocus) && !menuBlocksGameplay &&
+                !g_demoTarget && !guest.isDowned;
+            const bool p2Left=menuHeld(guest.device);
+            if (!sameOccupant(car,guest.menuVehicle) || guest.menuDevice!=guest.device || guest.menuPrimary!=menuPrimaryDevice) {
+                guest.vehicleMenuOwnership.update(false,p1OpeningVehMenu,p2Left);
+                guest.menuVehicle=car; guest.menuDevice=guest.device; guest.menuPrimary=menuPrimaryDevice;
+            }
+            const auto oldOwner=guest.vehicleMenuOwnership.owner;
+            vehicleMenuOwner=guest.vehicleMenuOwnership.update(eligible,p1OpeningVehMenu,p2Left);
+            if (oldOwner!=vehicleMenuOwner) {
+                char msg[128]{};
+                std::snprintf(msg,sizeof(msg),"DUO: vehicle menu input owner P%u -> P%u (Left held P1=%d P2=%d; native close unobserved)",oldOwner,vehicleMenuOwner,int(p1OpeningVehMenu),int(p2Left));
+                api->log(msg);
+            }
+
+            // Native LB Weapon Wheel & Trunk Storage HUD ownership (same LB button as P1).
+            const auto p1Bind = queryPedInventoryBinding(player, 1u);
+            const auto p2Bind = queryPedInventoryBinding(guest.actor, sameOccupant(player, guest.actor) ? 1u : 2u);
+            guest.invIsolation = duo::validateP2InventoryIsolation(p1Bind, p2Bind);
+            guest.nativeInvId = p2Bind.inventoryId;
+            const bool p2Isolated = (guest.invIsolation == duo::IsolationStatus::Isolated);
+            const bool uiAppActive = hasUiAppAny && shvi::nativedb::_UNNAMED::_0xDD3CEDB4D0457EDD(0);
+            const bool p2Lb = lbHeld(guest.device);
+            const bool trunkMode = guest.storageHeld ||
+                guest.invHudOwnership.mode == duo::NativeInventoryMode::TrunkStorage;
+            const auto reqMode = trunkMode
+                ? duo::NativeInventoryMode::TrunkStorage
+                : duo::NativeInventoryMode::WeaponWheel;
+            const bool invEligible = deviceReady(menuPrimaryDevice) && deviceReady(guest.device) &&
+                !guestInVeh && hasInteractFocus && !menuBlocksGameplay && !g_demoTarget && !guest.isDowned;
+            const bool guestPad=slot!=kControllerSlots.end() && inputBridge.HasGuestWheel();
+            const bool onFoot=guestPad && invEligible && p2Isolated && !trunkMode && !vehicleMenuOwner &&
+                !guest.vehicleMenu && !valid(guest.targetVeh) && !guest.jump.started;
+            const bool rb=guestPad && (padStates[slot-kControllerSlots.begin()].Gamepad.wButtons & kXInputRightShoulder);
+            const auto lbState=guest.leftShoulder.update(p2Lb,onFoot &&
+                (guest.invHudActive || (!p1HoldingLb && !guest.invHudOwnership.owner)),tNow);
+            const auto rbState=guest.rightShoulder.update(rb,onFoot && !p2Lb && !p1HoldingLb &&
+                !guest.invHudOwnership.owner,tNow);
+            quickGuest=(lbState.quick || rbState.quick) && !guest.invHudOwnership.owner;
+            wheelForwarded=lbState.wheel;
+            const auto oldInvOwner = guest.invHudOwnership.owner;
+            invHudOwner = guest.invHudOwnership.update(
+                tNow, invEligible,
+                trunkMode ? false : p1HoldingLb,
+                trunkMode ? guest.storageHeld : (guestPad ? wheelForwarded : p2Lb),
+                reqMode, uiAppActive, p2Isolated);
+            if (oldInvOwner != invHudOwner) {
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg),
+                              "DUO: native inv HUD owner P%u -> P%u (mode=%u LB P1=%d P2=%d uiApp=%d iso=%d p2Inv=0x%08X)",
+                              oldInvOwner, invHudOwner, static_cast<unsigned>(guest.invHudOwnership.mode),
+                              int(p1HoldingLb), int(p2Lb), int(uiAppActive), int(p2Isolated),
+                              static_cast<unsigned>(guest.nativeInvId));
+                api->log(msg);
+            }
+            guest.invHudActive = (invHudOwner == 2u);
+
+            if (slot!=kControllerSlots.end()) shared=1u+static_cast<unsigned>(slot-kControllerSlots.begin());
+            else if(guest.device==InputDevice::Keyboard && (p2Left || p2Lb)) {
+                shared=0x100u | (key_down(0x26)?0x200u:0u) | (key_down(0x28)?0x400u:0u)
+                    | (key_down(0x0D)?0x800u:0u) | (key_down(0x08)?0x1000u:0u)
+                    | (key_down(0x21)?0x2000u:0u) | (key_down(0x22)?0x4000u:0u);
+            }
         }
+        // Ownership is published before game input can merge the two controllers.
+        // Older SDL keeps its existing guest menu route; strict two-controller
+        // ownership requires V2. Keyboard-primary native input is not filtered here.
+        const unsigned activeHudOwner = vehicleMenuOwner ? vehicleMenuOwner : invHudOwner;
+        inputBridge.ShareVehicle(!inputBridge.HasVehicleMenuOwnership() && activeHudOwner==2 ? shared : 0);
+        if (activeHudOwner==2 && wheelForwarded) inputBridge.HoldGuestWheel(shared);
+        else inputBridge.OwnVehicleMenu(activeHudOwner,shared);
         const bool pauseForVehicle = dynamicCameraSelected && allInSameVeh;
         if (pauseForVehicle != coopCamPausedForVeh) {
             coopCamPausedForVeh = pauseForVehicle;
@@ -3508,16 +3798,8 @@ void run(void*) {
 
         #include "duo_aim.inl"
 
-        if (pickupAt && tNow >= pickupAt) {
-            for (auto [pool,prev] : beforePickup) {
-                const int current = A::GET_PED_AMMO_BY_TYPE(player,pool);
-                if (current > prev) guest.pickup(pool,current-prev);
-            }
-            pickupAt = 0;
-            syncAt = 0;
-        }
         if (!clones.empty() && tNow >= syncAt) {
-            syncInventory();
+            syncGuestInventoryFromPed(clones.front());
             syncAt = tNow + 4000;
         }
 
@@ -3728,6 +4010,8 @@ void run(void*) {
                 : g_demoTarget == c.slotId + 1 ? primaryPad : c.device;
             CloneInput in = menuBlocksGameplay || device == InputDevice::None ? CloneInput{} :
                 read_device_input(device, padStates, padConnected, winmmPads, prevJump, prevVehToggle, prevWeaponCycle, prevCrouch, prevReload);
+            // Remember the physical trigger even when the wheel consumes fire.
+            const bool r2Down=in.fire;
             if (appearanceRequest && device == InputDevice::Keyboard) {
                 in.aim = false;
                 in.fire = false;
@@ -3736,51 +4020,8 @@ void run(void*) {
             const bool driving = valid(controlCar) && hasGetSeat &&
                 sameOccupant(A::GET_PED_IN_VEHICLE_SEAT(controlCar,kDriverSeat),c.actor);
             if (!driving || menuBlocksGameplay) c.steering={};
+            #include "guest_vehicle_menu.inl"
             #include "guest_vehicle.inl"
-            const bool guestVehMenuActive = inVeh && in.vehicleMenu && !menuBlocksGameplay &&
-                (allInSameVeh || hasInteractFocus);
-            if (inVeh && in.vehicleMenu && !menuBlocksGameplay) {
-                c.vehMenuGraceUntilMs = tNow + 500;
-            } else if (!inVeh || menuBlocksGameplay) {
-                c.vehMenuGraceUntilMs = 0;
-            }
-            if (inVeh) {
-                c.crouched = false;
-                c.interactionHeld = in.interactHeld;
-                // A confirms in the vehicle menu. Never queue a jump for the exit frame.
-                in.jumpPressed = false;
-                if (guestVehMenuActive) {
-                    in.aimRight = in.aimUp = 0;
-                    in.aim = in.fire = false;
-                    in.handbrake = false;
-                }
-            }
-            c.vehicleMenu = guestVehMenuActive;
-            bool p1OpeningVehMenu = false;
-            if (primaryPad == InputDevice::Keyboard || autoProtUsesKeyboard) {
-                p1OpeningVehMenu = key_down(0x25);
-            } else {
-                const int p1Slot = primaryPad == InputDevice::Pad0 ? 0 : static_cast<int>(primaryPad) - 1;
-                if (p1Slot >= 0 && p1Slot < 4 && padConnected[p1Slot]) {
-                    p1OpeningVehMenu = (padStates[p1Slot].Gamepad.wButtons & kXInputDpadLeft) != 0;
-                }
-            }
-            // Vehicle submenu focus rules:
-            // - Never hijack PLAYER_PED_ID() continuously while just driving, otherwise GTA VI's
-            //   vehicle menu manager script sees a non-player ped and refuses to open the submenu.
-            // - Redirect focus ONLY during the active D-pad Left press / 500ms grace window when
-            //   P2 is driver (or alone in a separate vehicle).
-            const bool guestVehMenuLatch = inVeh && !menuBlocksGameplay &&
-                (guestVehMenuActive || tNow < c.vehMenuGraceUntilMs);
-            const bool wantVehFocus = hasInteractFocus && guestVehMenuLatch &&
-                (driving || !allInSameVeh);
-            if (wantVehFocus) {
-                const CoopInteractFocus focus{c.actor.lo, c.actor.hi, 1u, {}};
-                shvi::invoke<std::int32_t>(kPublishCoopInteractFocus, &focus);
-                c.interactFocusActive = true;
-            } else if (!c.storageHeld) {
-                release_interact_focus(c, hasInteractFocus);
-            }
             if (valid(c.heldBoot) && (in.entryHeld || in.interactHeld)) {
                 // While the shared menu has focus, A/B and LB are navigation.
                 in.jumpPressed=in.crouchPressed=in.wheelHeld=false;
@@ -3790,9 +4031,53 @@ void run(void*) {
                 c.usingScenario=false;
             }
             if (driving) { c.wasAiming = false; c.lastAimLock = {}; }
+            if (c.prevInvHudActive && !c.invHudActive) {
+                // Native LB weapon wheel / trunk HUD closed: sync P2's newly selected weapon & ammo.
+                const auto cur = clone_current_weapon(c.actor, hasGetCurWpn, hasHeldWpn);
+                const auto unarmed = hasUnarmed ? A::_GET_DEFAULT_UNARMED_WEAPON_HASH(c.actor) : 0u;
+                const auto sel = (cur == unarmed) ? 0u : cur;
+                c.lastEquippedWeapon = sel;
+                if (guest.selected != sel) { guest.selected = sel; guest.dirty = true; }
+                syncGuestInventoryFromPed(c);
+            }
+            if (quickGuest && i==0 && !inVeh && !c.invHudActive && !in.aim && !in.fire &&
+                !in.carModifier && !c.closeUntil && !c.isDowned && !in.vehTogglePressed &&
+                hasHasWeapon && hasSetWeapon && hasUnarmed && (hasGetCurWpn || hasHeldWpn)) {
+                const auto current=clone_current_weapon(c.actor,hasGetCurWpn,hasHeldWpn);
+                const auto owned=[&](std::uint32_t id) {
+                    return id && guest.pools.count(id) && id!=A::_GET_DEFAULT_UNARMED_WEAPON_HASH(c.actor)
+                        && (!checkGun || A::IS_WEAPON_A_GUN(id)) && A::HAS_PED_GOT_WEAPON(c.actor,id,0,false);
+                };
+                if (current && current!=A::_GET_DEFAULT_UNARMED_WEAPON_HASH(c.actor) && guest.pools.count(current)) {
+                    c.quickWeapon=current;
+                    equip(c,0,tNow);
+                } else if (!current || current==A::_GET_DEFAULT_UNARMED_WEAPON_HASH(c.actor)) {
+                    if (!c.quickWeapon || !guest.pools.count(c.quickWeapon)) {
+                        auto it=std::find_if(guest.owned.begin(),guest.owned.end(),owned);
+                        c.quickWeapon=it==guest.owned.end()?0u:*it;
+                    }
+                    if(c.quickWeapon) {
+                        // Select an existing item only. Never supply a loadout on a quick tap.
+                        A::SET_CURRENT_PED_WEAPON(c.actor,c.quickWeapon,true,0,false,false,4);
+                        c.lastEquippedWeapon=c.quickWeapon;
+                        guest.selected=c.quickWeapon;
+                        guest.dirty=true;
+                    }
+                }
+            }
+            c.prevInvHudActive = c.invHudActive;
+            if (c.invHudActive) {
+                // Suppress P2 gameplay actions while operating the native LB wheel / OBJETOS / consumables HUD.
+                in.aim = in.fire = false;
+                in.aimRight = in.aimUp = 0.0f;
+                in.reloadPressed = in.jumpPressed = in.crouchPressed = in.vehTogglePressed = false;
+                in.aimModeDown = false;
+            }
             if (!in.wheelHeld) c.suppressWheel = false;
-            else if (in.vehicleMenu) c.suppressWheel = true;
-            if (menuBlocksGameplay || driving || c.suppressWheel || in.vehicleMenu || device == InputDevice::None)
+            else if (in.vehicleMenu || c.invHudActive) c.suppressWheel = true;
+            if (menuBlocksGameplay || driving || c.suppressWheel || in.vehicleMenu || c.invHudActive ||
+                device == InputDevice::None ||
+                (coop_input::NativeMode() && hasInteractFocus && c.invIsolation == duo::IsolationStatus::Isolated))
                 c.wheel = {};
             else {
                 int index = 0;
@@ -3806,11 +4091,27 @@ void run(void*) {
                 if (choice >= 0) equip(c, choice ? guest.owned[choice-1] : 0,tNow);
                 if (c.wheel.open) { in.aim = in.fire = false; in.aimRight = in.aimUp = 0; }
             }
-            // Sample L3 and B crouch toggle BEFORE any early-continue branch so presses are never lost.
-            // Keep a short 280ms stick-idle grace window so clicking L3 slightly before pushing
-            // the stick or briefly recentering during a turn never drops sprint.
-            const bool sprintEdge=in.sprint && !c.prevSprintBtn;
-            c.prevSprintBtn=in.sprint;
+            if (in.aimModeDown && !c.modeHeld && !driving && !menuBlocksGameplay &&
+                !c.wheel.open && !in.wheelHeld && !in.vehicleMenu && !c.isDowned && !valid(c.heldBoot)) {
+                c.freeAim = !c.freeAim;
+                c.lastAimLock = {};
+                c.vehicleLock = false;
+                c.flick = {};
+                c.scanAt = c.freeAimAt = 0;
+                c.freeAimYaw = c.freeAimPitch = 0.f;
+                c.lastAimTaskMs = 0;
+            }
+            c.modeHeld = in.aimModeDown;
+            // Stop the owned aim task on release, even when another action consumes this tick.
+            if (c.aimWeapon && (inVeh || !finite(cpos) || c.lastEquippedWeapon!=c.aimWeapon ||
+                menuBlocksGameplay || c.wheel.open || in.jumpPressed || in.vehTogglePressed ||
+                (!in.aim && !in.fire) || in.reloadPressed || c.isDowned)) {
+                if (!inVeh && !c.isDowned) finish_guest_weapon(c);
+                c.aimWeapon=0;
+                c.wasAiming=c.footFire=c.shotActive=false;
+                c.lastAimLock={};
+            }
+            // Resolve gait before jump and aim branches can consume the frame.
             const float stickMag=std::hypot(in.moveFwd,in.moveRight);
             if (!inVeh && !menuBlocksGameplay && !c.wheel.open && !valid(c.targetVeh) &&
                 finite(cpos) && in.crouchPressed && !in.vehTogglePressed) {
@@ -3818,40 +4119,34 @@ void run(void*) {
                 c.wasCrouchedMoving = false;
                 in.crouchPressed = false; // consumed cleanly here so duo_interactions won't double-toggle
             }
-            if (inVeh || menuBlocksGameplay || c.wheel.open || in.aim || in.fire) {
-                c.sprintLatched=false;
-                c.sprintIdleSinceMs=0;
-            } else {
-                if (sprintEdge) {
-                    // Keep current stance (standing OR crouched) so L3 while crouched runs in crouch 1:1.
-                    c.sprintLatched=!c.sprintLatched;
-                    c.sprintIdleSinceMs=0;
-                } else if (stickMag<=.08f) {
-                    if (!c.sprintIdleSinceMs) c.sprintIdleSinceMs=tNow;
-                    else if (tNow-c.sprintIdleSinceMs>=280) c.sprintLatched=false;
-                } else {
-                    c.sprintIdleSinceMs=0;
-                }
-            }
-            in.sprint=in.sprint || c.sprintLatched;
-            c.focus = clampf(c.focus + dt * (!driving && in.aim ? -0.065f : 0.11f), 0.f, 1.f);
+            const bool blockedGait=inVeh || menuBlocksGameplay || c.wheel.open || in.aim || in.fire ||
+                device==InputDevice::None || c.isDowned || valid(c.targetVeh);
+            const bool keyboard=device==InputDevice::Keyboard;
+            const auto gait=c.gait.update(in.sprint,stickMag>.08f,blockedGait,keyboard || c.crouched,tNow);
+            in.jog=gait==duo::Gait::Jog;
+            in.sprint=gait==duo::Gait::Sprint || (keyboard && in.sprint && !blockedGait);
+            const bool punchPressed=in.reloadPressed && !inVeh && !c.lastEquippedWeapon &&
+                device!=InputDevice::Keyboard && !in.carModifier && !c.invHudActive;
+            if (punchPressed) in.reloadPressed=false;
             if (in.reloadPressed && !inVeh && !menuBlocksGameplay && !in.vehicleMenu &&
                 !in.jumpPressed && !in.carModifier && !c.wheel.open && !valid(c.heldBoot) &&
                 !valid(c.targetVeh) && !c.jump.started) {
                 reload_guest(c,clone_effective_weapon(c,hasGetCurWpn,hasHeldWpn),tNow,hasMaxClip,hasReload,infiniteAmmo);
             }
+            std::uint32_t closeFlags=0;
+            bool directGunFire = false;
             auto publishDirectPed = [&](bool driveMotion, bool jumpPulse, float heading, float blend) -> std::int32_t {
                 if (!hasDirectPedCtrl || inVeh || !finite(cpos) || menuBlocksGameplay ||
                     device == InputDevice::None || c.wheel.open || valid(c.targetVeh)) {
                     release_direct_ped_control(c, hasDirectPedCtrl);
                     return kCoopPedUnbound;
                 }
-                std::uint32_t pflags = 0u;
+                std::uint32_t pflags = closeFlags;
                 if (in.sprint) pflags |= kCoopPedFlagSprint;
                 if (in.jumpPressed || c.jump.started) pflags |= kCoopPedFlagJump;
                 if (c.crouched) pflags |= kCoopPedFlagCrouch;
-                if (in.aim || c.wasAiming) pflags |= kCoopPedFlagAim;
-                if (in.fire) pflags |= kCoopPedFlagFire;
+                if (in.aim || c.wasAiming || directGunFire) pflags |= kCoopPedFlagAim;
+                if (directGunFire || (in.fire && !c.aimWeapon && !closeFlags)) pflags |= kCoopPedFlagFire;
                 if (in.reloadPressed) pflags |= kCoopPedFlagReload;
                 if (stickMag > 0.08f) pflags |= kCoopPedFlagMoving;
                 if (!c.crouched && !in.aim && !in.fire) pflags |= kCoopPedFlagAllowClimb;
@@ -3864,6 +4159,10 @@ void run(void*) {
                 };
                 const std::int32_t res = shvi::invoke<std::int32_t>(kPublishCoopPed, &pc);
                 c.directPedControlActive = (res & kCoopPedApplied) != 0;
+                if (res & kCoopPedSprintDenied) {
+                    c.gait.sprintDenied();
+                    c.wasSprinting = false;
+                }
                 return res;
             };
             const auto liveMotion = guest_motion(in, c.crouched, camFx, camFy, camRx, camRy);
@@ -3871,8 +4170,22 @@ void run(void*) {
             const float liveBlend = liveMotion ? liveMotion->blend : 0.0f;
             // Protect the native jump from competing locomotion and aim tasks while keeping
             // live CPedMotionData blend/heading active so walk-jump never aborts and landing never hard-brakes.
-            if (inVeh || !finite(cpos) || !valid(player) || !api->entity_ptr) c.jump = {};
-            else if (in.jumpPressed || c.jump.queued || c.jump.started) {
+            const bool invalidMovement = inVeh || !finite(cpos) || !valid(player) || !api->entity_ptr;
+            bool retryJump=false;
+            if (invalidMovement || in.jumpPressed || c.jump.started || c.traversal.started ||
+                menuBlocksGameplay || c.wheel.open || c.invHudActive || device==InputDevice::None) {
+                c.closeInput.update(r2Down,false);
+            }
+            if (invalidMovement) {
+                c.jump={};
+                c.traversal={};
+            } else if (c.traversal.started) {
+                const auto step=c.traversal.update(tNow,A::IS_PED_CLIMBING(c.actor) || A::IS_PED_VAULTING(c.actor));
+                if (step==duo::Traversal::Result::Wait) continue;
+                retryJump=step==duo::Traversal::Result::RetryJump && !in.aim && !in.fire &&
+                    !c.crouched && !valid(c.targetVeh) && !c.isDowned;
+            }
+            if (!invalidMovement && (retryJump || in.jumpPressed || c.jump.queued || c.jump.started)) {
                 const bool airborne = checkAir && A::IS_ENTITY_IN_AIR(c.actor);
                 const bool active = airborne || (reportsJump && A::IS_PED_JUMPING(c.actor));
                 const bool blocked = (checkSwim && A::IS_PED_SWIMMING(c.actor)) ||
@@ -3887,7 +4200,35 @@ void run(void*) {
                 }
                 if (menuBlocksGameplay || device==InputDevice::None || c.wheel.open) {
                     c.jump.queued=0;
-                } else if (c.jump.start(in.jumpPressed,active,tNow)) {
+                } else if (c.jump.start(retryJump || in.jumpPressed,active,tNow)) {
+                    // Request one native action. Never queue a climb on top of a running jump.
+                    if (!retryJump && canTraverse && liveMotion && !in.aim && !in.fire &&
+                        !c.crouched && !valid(c.targetVeh) && !c.isDowned) {
+                        // Cast only on a fresh grounded jump. Check map, vehicles and objects, ignoring P2.
+                        const float dx=-std::sin(liveHeading),dy=std::cos(liveHeading);
+                        bool obstacle=false;
+                        for (float z : {0.f,-.38f,.38f}) {
+                            auto from=cpos,to=cpos;
+                            from.z+=z; to.z+=z;
+                            to.x+=dx*1.55f; to.y+=dy*1.55f;
+                            const auto h=A::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(from,to,19,c.actor,7);
+                            if (!h) continue;
+                            alignas(16) std::uint64_t hit[4]{},end[4]{},normal[4]{},obj[4]{};
+                            const auto result=A::GET_SHAPE_TEST_RESULT(h,
+                                reinterpret_cast<std::uintptr_t>(hit),reinterpret_cast<std::uintptr_t>(end),
+                                reinterpret_cast<std::uintptr_t>(normal),reinterpret_cast<std::uintptr_t>(obj),false);
+                            if (result==2 && hit[0]) {obstacle=true;break;}
+                        }
+                        if (obstacle) {
+                            release_direct_ped_control(c,hasDirectPedCtrl);
+                            c.jump={};
+                            c.traversal={tNow,0};
+                            c.wasMoving=c.wasSprinting=c.wasCrouchedMoving=false;
+                            c.walkAt=0;
+                            A::TASK_CLIMB(c.actor,false);
+                            continue;
+                        }
+                    }
                     bool accepted = false;
                     if (hasDirectPedCtrl) {
                         const std::int32_t res = publishDirectPed(true, true, liveHeading, liveBlend);
@@ -3915,14 +4256,110 @@ void run(void*) {
                 }
                 c.jump.started=0;
             }
-            // Never let native AI start autonomous combat or fleeing on a clone when its player isn't aiming/firing
-            if (!c.storyPartner && !inVeh && !in.aim && !in.fire && !valid(c.targetVeh) &&
-                ((hasInCombat && A::IS_PED_IN_COMBAT(c.actor, Ref{})) ||
-                 (c.usesNpcAppearance && hasFleeing && A::IS_PED_FLEEING(c.actor)))) {
-                clear_npc_behavior(c.actor);
-                if (hasStand) A::TASK_STAND_STILL(c.actor, -1);
-                c.wasMoving = false;
-                c.wasAiming = false;
+            // R2 belongs to a gun until it has actually been holstered. Never turn
+            // an empty magazine, weapon change or blocked input into a punch.
+            const bool bareHands=!c.lastEquippedWeapon;
+            const auto handWeapon=(bareHands && (in.fire || punchPressed)) ?
+                clone_current_weapon(c.actor,hasGetCurWpn,hasHeldWpn) : 0u;
+            const bool canStrike=bareHands && hasCloseCombat && !inVeh && !menuBlocksGameplay &&
+                (!handWeapon || (checkGun && !A::IS_WEAPON_A_GUN(handWeapon))) &&
+                !c.wheel.open && !in.wheelHeld && !in.vehicleMenu && !valid(c.heldBoot) &&
+                !valid(c.targetVeh) && !in.vehTogglePressed && !c.isDowned && finite(cpos) &&
+                device!=InputDevice::None && !in.jumpPressed &&
+                (!hasIsRagdoll || !A::IS_PED_RAGDOLL(c.actor)) &&
+                (!checkAir || !A::IS_ENTITY_IN_AIR(c.actor)) &&
+                (!checkSwim || !A::IS_PED_SWIMMING(c.actor)) &&
+                (!checkClimb || !A::IS_PED_CLIMBING(c.actor)) &&
+                (!checkVault || !A::IS_PED_VAULTING(c.actor));
+            const bool canStart=canStrike && !c.invHudActive && !c.jump.started && !c.closeUntil;
+            const bool r2Fresh=c.closeInput.update(r2Down,in.fire && canStrike && !c.invHudActive && !c.jump.started);
+            const bool trigger=r2Fresh && canStart;
+            const bool grab=trigger && device!=InputDevice::Keyboard && !punchPressed &&
+                has("TASK_PUT_PED_DIRECTLY_INTO_GRAPPLE");
+            const bool strike=(punchPressed && canStart) || (trigger && (grab || device==InputDevice::Keyboard));
+            if (c.closeUntil) {
+                const bool active=canStrike && valid(c.closeTarget) && A::DOES_ENTITY_EXIST(c.closeTarget) &&
+                    !A::IS_ENTITY_DEAD(c.closeTarget) && tNow<c.closeUntil &&
+                    dist_sq(cpos,A::GET_ENTITY_COORDS(c.closeTarget,true))<9.f;
+                // A contextual takedown can outlast a normal hit. Never clear
+                // the actor's task tree in the middle of a paired animation.
+                const bool paired=!inVeh && !c.isDowned && A::GET_PED_IS_GRAPPLING(c.actor);
+                if ((active || paired) && !c.invHudActive) {
+                    if (c.requestedGrapple) {
+                        const bool gripStrike = punchPressed || (paired && r2Fresh);
+                        closeFlags = (in.fire ? kCoopPedFlagGrapple : kCoopPedFlagGripRelease) |
+                                     (gripStrike ? (kCoopPedFlagGripAttack | kCoopPedFlagMelee) : 0u);
+                        if (in.fire && paired && tNow + 800 > c.closeUntil) {
+                            c.closeUntil = tNow + 1500;
+                        } else if (!in.fire && !paired && tNow + 350 < c.closeUntil) {
+                            c.closeUntil = tNow + 350;
+                        }
+                    } else {
+                        closeFlags = punchPressed ? kCoopPedFlagMelee : 0u;
+                        if (punchPressed && tNow + 600 > c.closeUntil) {
+                            c.closeUntil = tNow + 1150;
+                        }
+                    }
+                    publishDirectPed(false,false,liveHeading,0.f);
+                }
+                if (active || paired) continue;
+                c.closeTarget={};
+                c.closeUntil=0;
+                c.requestedGrapple=false;
+                if (!paired && !inVeh && !c.isDowned && (A::IS_PED_RUNNING_MELEE_TASK(c.actor) || A::IS_PED_IN_MELEE_COMBAT(c.actor)))
+                    A::CLEAR_PED_TASKS(c.actor,false,false);
+            }
+            if (strike) {
+                const auto forward=A::GET_ENTITY_FORWARD_VECTOR(c.actor);
+                std::array<Ref,256> people{};
+                const int count=shvi::world_get_all(SHVI_ENTITY_PED,people.data(),int(people.size()));
+                float closest=2.f*2.f;
+                Ref victim{};
+                for (int j=0;j<count && j<int(people.size());++j) {
+                    const Ref e=people[j];
+                    if (!is_valid_combat_target(e,c.actor,cpos,2.f,player,clones,true) ||
+                        !A::IS_ENTITY_VISIBLE(e) || !A::IS_PED_HUMAN(e) || A::IS_PED_IN_ANY_VEHICLE(e,false,false,false)) continue;
+                    const auto pos=A::GET_ENTITY_COORDS(e,true);
+                    const float dx=pos.x-cpos.x,dy=pos.y-cpos.y,d2=dist_sq(cpos,pos);
+                    if (!finite(forward) || d2>=closest || std::abs(pos.z-cpos.z)>.95f ||
+                        dx*forward.x+dy*forward.y<=.55f*std::hypot(dx,dy) ||
+                        !A::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(c.actor,e,false,false)) continue;
+                    closest=d2;
+                    victim=e;
+                }
+                if (valid(victim)) {
+                    closeFlags = grab ? kCoopPedFlagGrapple : kCoopPedFlagMelee;
+                    publishDirectPed(false,false,liveHeading,0.f);
+                    c.wasMoving=c.wasAiming=c.wasSprinting=false;
+                    c.lastAimLock={};
+                    // 1794606036, script marshallers 37C0750 / 37C0880.
+                    alignas(16) Ref pack[5]{c.actor,victim};
+                    auto data=reinterpret_cast<unsigned char*>(pack);
+                    data[32]=data[34]=1;
+                    std::memset(data+40,0xff,4);
+                    if (grab) shvi::invoke<int>(shvi::sdk::EngineHash("TASK_PUT_PED_DIRECTLY_INTO_GRAPPLE"),shvi_p2u(pack));
+                    else A::TASK_MELEE(shvi_p2u(pack));
+                    c.closeTarget=victim;
+                    c.requestedGrapple=grab;
+                    c.closeUntil=tNow+(grab ? 3200 : 1150);
+                    continue;
+                }
+            }
+            if (!inVeh && bareHands) in.fire=false;
+            // Fleeing can holster the weapon even while R2 is held. The default
+            // Lucia clone is not marked usesNpcAppearance. Leave story peds alone.
+            if (!c.storyPartner && !inVeh && !valid(c.targetVeh) && !c.isDowned) {
+                const bool fleeing=hasFleeing && A::IS_PED_FLEEING(c.actor);
+                const bool autonomous=!in.aim && !in.fire && hasInCombat && A::IS_PED_IN_COMBAT(c.actor,Ref{});
+                if ((fleeing || autonomous) && ownedGuest(c.actor)) {
+                    clear_npc_behavior(c.actor);
+                    if (hasStand) A::TASK_STAND_STILL(c.actor,-1);
+                    c.wasMoving=c.wasAiming=c.footFire=c.shotActive=false;
+                    c.aimWeapon=0;
+                    c.lastAimLock={};
+                    if (fleeing && c.lastEquippedWeapon && hasSetWeapon)
+                        A::SET_CURRENT_PED_WEAPON(c.actor,c.lastEquippedWeapon,true,0,false,false,4);
+                }
             }
 
             #include "guest_context.inl"
@@ -4034,10 +4471,12 @@ void run(void*) {
                         bool directApplied = false;
                         if (hasDirectVehCtrl) {
                             const auto dd = duo::computeDirectDrive(
-                                in.steer, in.throttle, in.brake, in.handbrake, fwdSpeed, c.steering, dt);
-                            const CoopVehicleControl vc{
-                                veh.lo, veh.hi, dd.steer, dd.throttle, dd.brake, dd.handbrake, 1u, {0, 0}
+                                in.steer, in.throttle, in.brake, in.handbrake, fwdSpeed, c.steering, dt,
+                                hasEntitySpeed ? A::GET_ENTITY_SPEED(veh) : fwdSpeed);
+                            CoopVehicleControl vc{
+                                veh.lo, veh.hi, dd.steer, dd.throttle, dd.brake, dd.handbrake, 1u, 0
                             };
+                            vc.setWheelAxis(in.steer);
                             if (shvi::invoke<std::int32_t>(kPublishCoopVehicle, &vc) == kCoopVehicleApplied) {
                                 directApplied = true;
                                 c.directVehControlActive = true;
@@ -4144,8 +4583,9 @@ void run(void*) {
                     A::SET_VEHICLE_CHEAT_POWER_INCREASE(c.controlVehicle, 1.0f);
                 c.cheatPowerBoosted = false;
             }
-            // --- Aiming, strafing and firing on foot (always-on clone auto-aim) ---
-            if ((in.aim || in.fire) && finite(cpos)) {
+            // --- Aiming, strafing and firing on foot ---
+            if (!bareHands && (in.aim || in.fire) && finite(cpos) && !c.wheel.open &&
+                !in.reloadPressed && !in.vehTogglePressed && tNow>=c.reloadUntilMs) {
                 clear_clone_veh_target(c);
                 const bool freshAim = !c.wasAiming;
                 c.wasAiming = true;
@@ -4155,58 +4595,76 @@ void run(void*) {
                 }
 
                 const Vec3 aimPos = guestAim(c,in,cpos,freshAim,{});
-                const Ref target = c.lastAimLock;
-
-                std::uint32_t w = clone_effective_weapon(c, hasGetCurWpn, hasHeldWpn);
-                const bool armedNow = is_firearm_weapon(w) && guest.remaining(w) >= 0;
-
-                if (!armedNow) {
-                    // Unarmed melee attack against closest foe in front
-                    if (in.fire && valid(target) && !c.vehicleLock && hasCombatPed && (freshAim || (tNow - c.lastAimTaskMs >= 2000))) {
-                        A::TASK_COMBAT_PED(c.actor, target, 0, 0, 0, 0);
-                        c.lastAimTaskMs = tNow;
-                    }
+                const auto w=c.lastEquippedWeapon;
+                const auto held=clone_current_weapon(c.actor,hasGetCurWpn,hasHeldWpn);
+                if (!w || guest.remaining(w)<0 || ((hasGetCurWpn || hasHeldWpn) &&
+                    (!held || (checkGun && !A::IS_WEAPON_A_GUN(held))))) {
+                    finish_guest_weapon(c);
+                    c.wasAiming=c.footFire=c.shotActive=false;
+                    c.lastAimLock={};
                     continue;
                 }
 
-                if (hasHeading) {
-                    float aimHdg = wrap_rad(std::atan2(-(aimPos.x - cpos.x), aimPos.y - cpos.y));
-                    A::SET_ENTITY_HEADING(c.actor, aimHdg);
-                }
-
-                // Native smooth crouch stance is driven 1:1 by CPedMotionData (never FORCE_PED_MOTION_STATE).
-                if (!c.crouched && hasAimWalkTask) {
-                    const bool walking = stickMag > .08f;
-                    Vec3 go = cpos;
-                    float aimSpeed = 0.0f;
-                    if (walking) {
-                        float mdx = camFx * in.moveFwd + camRx * in.moveRight;
-                        float mdy = camFy * in.moveFwd + camRy * in.moveRight;
-                        float mlen = std::hypot(mdx, mdy);
-                        if (mlen > 0.001f) { mdx /= mlen; mdy /= mlen; }
-                        go = Vec3{cpos.x + mdx * 3.0f, cpos.y + mdy * 3.0f, cpos.z};
-                        aimSpeed = std::clamp(stickMag,.35f,1.f);
+                if (hasFootWeapon) {
+                    const bool reloading = hasPedReloading && A::IS_PED_RELOADING(c.actor);
+                    if (reloading) c.trigger = {};
+                    if (hasInfClip) A::SET_PED_INFINITE_AMMO_CLIP(c.actor,infiniteAmmo);
+                    if (c.clipWeapon!=w) {
+                        c.clipWeapon=w;
+                        const int capacity=guest_clip_size(c,w,hasMaxClip);
+                        c.clipAmmoLeft=infiniteAmmo ? capacity : std::min(capacity,guest.remaining(w));
                     }
-                    const bool goMoved = (std::fabs(go.x - c.lastAimGo.x) + std::fabs(go.y - c.lastAimGo.y)) > (walking ? 1.0f : 6.0f);
-                    const bool aimMoved = (std::fabs(aimPos.x - c.lastAimTarget.x) + std::fabs(aimPos.y - c.lastAimTarget.y) + std::fabs(aimPos.z - c.lastAimTarget.z)) > 0.45f;
-                    const bool transition = freshAim || walking != c.lastAimWalking || in.crouchPressed;
+                    const bool shot=hasPedShooting && A::IS_PED_SHOOTING(c.actor);
+                    if (shot && !c.shotActive && c.aimWeapon==w) {
+                        c.lastShotMs=tNow;
+                        if (!infiniteAmmo) {
+                            guest.spend(w);
+                            c.clipAmmoLeft=std::max(0,c.clipAmmoLeft-1);
+                        }
+                    }
+                    c.shotActive=shot;
+                    const bool pressed=!reloading && in.fire && (infiniteAmmo || guest.remaining(w)>0);
+                    if (freshAim || c.aimWeapon!=w) c.trigger={};
+                    const auto requestMode=c.trigger.update(pressed && hasNativeTrigger,shot,tNow);
+                    const bool fire=hasDirectPedCtrl ? pressed :
+                        (hasNativeTrigger ? requestMode==duo::FootTrigger::Request::Sustain : pressed);
+                    directGunFire = fire && held==w;
+                    const bool allowPullFallback = freshAim || !hasDirectPedCtrl ||
+                        (c.trigger.pressedAt>0 && tNow>=c.trigger.pressedAt && (tNow-c.trigger.pressedAt)>=120);
+                    if (!reloading && requestMode==duo::FootTrigger::Request::Pull && allowPullFallback &&
+                        held==w && A::IS_PED_WEAPON_READY_TO_SHOOT(c.actor)) {
+                        const auto to=guest_weapon_point(c.actor,cpos,aimPos,wheelRay);
+                        if (finite(to)) A::_SHOOT_TRIGGER_AT_COORDS(c.actor,to,false,1.f,0,1.f);
+                    }
+                    // The upper-body task owns aim and recoil. Leave locomotion
+                    // on the same P2 motion bridge as normal walking.
+                    const bool transition=freshAim || c.footFire!=fire || c.aimWeapon!=w;
                     const auto age=tNow-c.lastAimTaskMs;
-                    // Keep tracking every frame without restarting the same animation on bone jitter.
-                    if (transition || goMoved || (aimMoved && age>=220) || age>=3500) {
-                        A::TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(c.actor, go, aimPos, aimSpeed, 0.5f, 0, 0, 0, Ref{});
-                        c.lastAimTaskMs = tNow;
-                        c.lastAimGo = go;
-                        c.lastAimTarget = aimPos;
-                        c.lastAimWalking = walking;
+                    const auto minAge = fire ? 220ull : 100ull;
+                    const float minCos = fire ? 0.9981348f : 0.9993908f; // ~3.5 deg firing, ~2.0 deg aiming
+                    const bool aimMoved = duo::aimDirectionChanged(
+                        cpos.x, cpos.y, cpos.z,
+                        c.lastAimTarget.x, c.lastAimTarget.y, c.lastAimTarget.z,
+                        aimPos.x, aimPos.y, aimPos.z, minCos);
+                    if (!reloading && (transition || (age>=minAge && aimMoved) || age>=3600)) {
+                        // Build 1794606036, 0x44C8CF0 -> 0x44DBE60. +0 is firingPatternHash
+                        // (0 = aim only, 0xC6EE6B4C = FIRING_PATTERN_FULL_AUTO). +0x40 is duration ms.
+                        alignas(16) unsigned char request[0x70]{};
+                        const auto point=guest_weapon_point(c.actor,cpos,aimPos,wheelRay);
+                        const std::uint32_t firingPattern=fire ? 0xC6EE6B4Cu : 0u;
+                        const int duration=4000;
+                        std::memcpy(request,&firingPattern,4);
+                        std::memcpy(request+0x20,&point,12);
+                        std::memcpy(request+0x30,&point,12);
+                        std::memcpy(request+0x40,&duration,4);
+                        A::TASK_SHOOT_WITH_WEAPON(c.actor,shvi_p2u(request));
+                        c.footFire=fire;
+                        c.aimWeapon=w;
+                        c.lastAimTaskMs=tNow;
+                        c.lastAimTarget=aimPos;
                     }
-                }
-
-                if (in.fire) {
+                } else if (in.fire) {
                     fire_clone_weapon(c, w, aimPos, tNow, hasWpnGroup, hasMaxClip, hasReload, hasWpnEnt, hasShootIgnore, hasShootBullet, infiniteAmmo);
-                }
-                if (!c.crouched) {
-                    publishDirectPed(false, false, c.walkHeading, 0.0f);
-                    continue;
                 }
             } else if (c.wasAiming) {
                 c.wasAiming = false;
@@ -4238,7 +4696,7 @@ void run(void*) {
                 if (hasMaxBlend) A::SET_PED_MAX_MOVE_BLEND_RATIO(c.actor, 3.0f);
                 if (motion) {
                     const bool wantSprint = in.sprint && motion->blend > 1.05f;
-                    const float targetBlend = wantSprint ? 3.0f : motion->blend;
+                    const float targetBlend = motion->blend;
                     c.walkHeading = motion->heading;
                     c.walkBlend = targetBlend;
                     c.walkAt = tNow;
@@ -4326,7 +4784,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     if (SHVI_API_HAS(api, keyboard_register) && api->keyboard_register) {
         g_keyboardRegistered = api->keyboard_register(&on_key, nullptr) == SHVI_OK;
     }
-    api->log("GTA VI DUO 0.3.6 loaded - P1 + P2");
+    api->log("GTA VI DUO 0.3.9 loaded - P1 + P2");
     if (g_demoEnabled) api->log("story_probe: main input transfer enabled for testing");
     return api->script_register(SHVI_THIS_MODULE, run, nullptr);
 }
